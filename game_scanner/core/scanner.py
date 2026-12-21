@@ -39,11 +39,13 @@ def _recommend(findings: list[LayerFinding], game_name: str, plugins: list[dict]
             reasons.append("O manifesto registra callbacks observados em um piloto anterior.")
         if not plugin.get("runtime_hook_confirmed"):
             reasons.append("O manifesto ainda não marca o hook como confirmado; este scan também não valida runtime.")
-    elif any(word in evidence_text for word in ("articy", "dialoguefragment", "externalid")):
+    elif ("articy" in evidence_text or
+          ("dialoguefragment" in evidence_text and any(word in evidence_text for word in ("externalid", "shortid"))) or
+          any(word in evidence_text for word in ("yarnspinner", "yarnproject", "inkle", "inkruntime", "inkstory"))):
         code = "GAME_SPECIFIC_ADAPTER"
         title = f"{game_name} — adapter específico candidato"
-        reasons = ["Sinais de narrativa/diálogo específicos foram encontrados.",
-                   "A disponibilidade do identificador em runtime ainda precisa ser provada."]
+        reasons = ["O scan encontrou a assinatura de um sistema narrativo conhecido.",
+                   "Ainda precisamos confirmar se o jogo entrega uma chave estável ao começar cada fala."]
     elif "unity" in (engine_finding.summary + " " + build.summary).casefold():
         code = "GENERIC_UNITY_ADAPTER"
         title = "Adapter genérico Unity como opção a investigar"
@@ -110,6 +112,16 @@ def run_scan(target: str | Path, progress=None) -> DiagnosticReport:
         recommendation=_recommend(findings, name, find_game_plugins(name)),
         warnings=list(context.warnings),
         inventory_summary={"files_seen": len(context.files),
+                           "audio_standalone_files": sum(item.suffix in audio.AUDIO_SUFFIXES
+                                                         for item in context.files),
+                           "audio_bank_files": sum(item.suffix in {".bank", ".bnk", ".wem"}
+                                                    and any(word in item.relative_path.casefold()
+                                                            for word in ("audio", "sound", "streamingassets", "wwise", "fmod"))
+                                                    for item in context.files),
+                           "localization_bundles": sum(item.suffix == ".bundle"
+                                                       and any(word in item.relative_path.casefold()
+                                                               for word in ("localization", "localisation", "locale", "language"))
+                                                       for item in context.files),
                            "binary_files_with_signatures": len({path for hits in context.token_matches.values()
                                                                  for path, _ in hits})},
     )
