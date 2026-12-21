@@ -1,0 +1,30 @@
+.dubbing-view{grid-template-rows:minmax(0,1fr) 19px}
+.dub-status-map{position:relative;display:grid;grid-template-rows:auto auto 6px auto minmax(0,1fr) auto;gap:5px;padding:8px 12px;overflow:hidden;min-height:0;color:#e9f0fa;background:#111923}
+.dub-status-top,.dub-status-progress,.dub-status-meta,.dub-status-legend{display:flex;align-items:center;gap:12px;flex-wrap:wrap}
+.dub-status-top{height:39px;min-height:39px;justify-content:space-between;flex-wrap:nowrap;padding:0 10px}
+.dub-status-top>div:first-child{display:grid;gap:2px;min-width:0}
+.dub-status-top>.dock-header-actions{display:flex;align-items:center;flex:0 0 auto;gap:5px;height:100%}
+.dub-status-top>.dock-header-actions>#dubStatusState{margin-right:8px;color:#9bd7b0;font-size:10px;white-space:nowrap}
+.dub-status-top h2{font-size:14px}
+.dub-status-top small{color:#a5b4c5;font-size:10px}
+.dub-status-progress b{font-size:17px}
+.dub-status-progress span,.dub-status-meta,.dub-status-legend{font-size:10px}
+.dub-status-track{background:#2b3542;border-radius:5px;overflow:hidden}
+.dub-status-track span{display:block;height:100%;background:#19bb68;width:0}
+.dub-status-meta{justify-content:space-between}
+.dub-status-map canvas{display:block;width:100%;height:100%;min-height:55px;cursor:pointer}
+.dub-status-point-tooltip{position:absolute;z-index:30;display:grid;gap:5px;width:max-content;max-width:min(420px,calc(100% - 16px),85vw);max-height:min(170px,calc(100% - 16px));box-sizing:border-box;overflow:auto;padding:9px 11px;border:1px solid #4b6482;border-radius:5px;background:#172438;color:#e9f0fa;box-shadow:0 8px 22px #0009;pointer-events:auto;overscroll-behavior:contain;scrollbar-width:thin;font-size:11px}
+.dub-status-point-tooltip[hidden]{display:none}
+.dub-status-point-tooltip span{color:#b2c3d9}
+.dub-status-point-tooltip p{margin:0;white-space:pre-wrap;overflow-wrap:anywhere}
+.dub-status-point-tooltip #dubStatusPointReason{color:#ff9aa0}
+.dub-status-legend{justify-content:space-between;gap:5px}
+.dub-status-legend .button{min-height:22px;padding:2px 7px;font-size:10px}
+#dubCriticalErrorDialog,#dubStatusErrorsDialog{max-width:min(700px,90vw);max-height:80vh;overflow:auto}
+#dubStatusErrorsList{display:grid;gap:9px;margin:12px 0}
+#dubStatusErrorsList p{overflow-wrap:anywhere}
+@media(max-height:760px){.dubbing-view{grid-template-rows:minmax(0,1fr) 17px}}
+.dub-lines-table th.dub-audio-head{min-width:98px}
+.dub-lines-table .dub-line-audio-cell{white-space:nowrap;text-overflow:clip;overflow:visible}
+.dub-lines-table .dub-line-generate-button{min-width:51px;min-height:24px;padding:2px 6px;margin-left:4px;color:#8fc9ff;font-size:10px;line-height:1}
+.dub-lines-table .dub-line-generate-button:disabled{opacity:.4;cursor:not-allowed}

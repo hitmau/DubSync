@@ -35,6 +35,7 @@ build/
 desktop/DubSync.Desktop/bin/
 desktop/DubSync.Desktop/obj/
 desktop/artifacts/
+desktop/DubSync.Desktop/publish/
 integration/plugins/replaced-articy/runtime/bin/
 integration/plugins/replaced-articy/runtime/obj/
 

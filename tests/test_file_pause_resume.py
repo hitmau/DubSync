@@ -116,6 +116,34 @@ class FilePauseResumeTests(unittest.TestCase):
         self.assertNotIn("resume_source_time", launched_config[0])
         self.assertNotIn("analysis_totals", launched_config[0])
 
+    def test_clear_cancelled_block_removes_only_its_events_and_checkpoint(self):
+        other_session = str(uuid.uuid4())
+        self.store.create_session(other_session, "file", str(self.video), 170, 730,
+                                  "pt", {"mode": "file", "path": str(self.video)}, "complete")
+        cancelled_id, _ = self.store.add_event(self.session_id, dialogue(905))
+        other_id, _ = self.store.add_event(other_session, dialogue(180))
+        self.store.finish_event(cancelled_id, 906)
+        self.store.finish_event(other_id, 181)
+        manager = SessionManager(self.store)
+
+        result = manager.clear_stopped_session_events(self.session_id)
+
+        self.assertEqual(result["deleted_events"], 1)
+        self.assertEqual(result["state"], "stopped")
+        self.assertIsNone(self.store.event(cancelled_id))
+        self.assertIsNotNone(self.store.event(other_id))
+        session = self.store.session(self.session_id)
+        self.assertEqual(session["state"], "stopped")
+        self.assertNotIn("resume_source_time", session["config_json"])
+        self.assertNotIn("analysis_totals", session["config_json"])
+
+    def test_clear_cancelled_block_refuses_active_processing(self):
+        manager = SessionManager(self.store)
+        self.store.set_session_state(self.session_id, "running")
+
+        with self.assertRaisesRegex(ValueError, "interrupção segura"):
+            manager.clear_stopped_session_events(self.session_id)
+
 
 if __name__ == "__main__":
     unittest.main()

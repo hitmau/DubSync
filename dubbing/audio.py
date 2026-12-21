@@ -104,6 +104,53 @@ def wav_duration_ms(path: Path) -> int:
     return round(float(probe.stdout.strip()) * 1000)
 
 
+def audio_media_type(path: Path) -> str:
+    """Return a browser-friendly content type for a stored take."""
+    return {
+        ".wav": "audio/wav",
+        ".flac": "audio/flac",
+        ".mp3": "audio/mpeg",
+        ".m4a": "audio/mp4",
+        ".aac": "audio/aac",
+        ".ogg": "audio/ogg",
+        ".opus": "audio/ogg",
+    }.get(path.suffix.lower(), "application/octet-stream")
+
+
+def encode_lossless_flac(source: Path, destination: Path) -> int:
+    """Encode a take to FLAC and verify its stream and duration before use."""
+    if not source.is_file() or source.stat().st_size <= 44:
+        raise ValueError("O WAV de origem está vazio ou não existe.")
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    _run([
+        "ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error", "-y", "-i", str(source),
+        "-map", "0:a:0", "-vn", "-c:a", "flac", "-compression_level", "8", "-f", "flac",
+        str(destination),
+    ])
+    probe = _run([
+        "ffprobe", "-v", "error", "-select_streams", "a:0", "-show_entries",
+        "stream=codec_name,sample_rate,channels:format=duration", "-of", "json", str(destination),
+    ])
+    info = json.loads(probe.stdout or "{}")
+    streams = info.get("streams") or []
+    if not streams or streams[0].get("codec_name") != "flac":
+        destination.unlink(missing_ok=True)
+        raise RuntimeError("A conversão FLAC não gerou uma faixa de áudio válida.")
+    duration_ms = round(float((info.get("format") or {}).get("duration") or 0) * 1000)
+    source_duration_ms = wav_duration_ms(source)
+    if duration_ms <= 0 or abs(duration_ms - source_duration_ms) > 20:
+        destination.unlink(missing_ok=True)
+        raise RuntimeError("A validação FLAC detectou duração diferente do WAV original.")
+    decode = _run([
+        "ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error", "-i", str(destination),
+        "-map", "0:a:0", "-f", "null", "-",
+    ])
+    if decode.returncode != 0:
+        destination.unlink(missing_ok=True)
+        raise RuntimeError("O áudio FLAC não pôde ser decodificado integralmente.")
+    return duration_ms
+
+
 def apply_voice_effect(audio_bytes: bytes, effect: str | None) -> bytes:
     """Apply an optional local finishing effect to a generated WAV."""
     selected = str(effect or "none").strip().lower()

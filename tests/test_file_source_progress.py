@@ -4,6 +4,7 @@ import io
 import tempfile
 import threading
 import unittest
+import base64
 from pathlib import Path
 from unittest.mock import patch
 
@@ -11,6 +12,7 @@ import cv2
 import numpy as np
 
 from Dupsync.capture.file_source import FileVideoSource
+from Dupsync.capture.session_manager import file_preview
 
 
 class _CaptureMetadata:
@@ -162,6 +164,39 @@ class _WindowCapture:
 
 
 class FileSourceProgressTests(unittest.TestCase):
+    def test_webm_file_preview_returns_single_frame_without_starting_analysis(self):
+        class PreviewFrameSource:
+            def __init__(self, path, session_id, start, duration):
+                self.request = (Path(path), session_id, start, duration)
+
+            def open(self):
+                pass
+
+            def iter_frames(self):
+                return iter([type("Packet", (), {"image": np.full((12, 20, 3), 75, np.uint8)})()])
+
+            def close(self):
+                self.closed = True
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            video = Path(temp_dir) / "existing.webm"
+            video.write_bytes(b"webm preview fixture")
+            created = []
+
+            def create_source(path, session_id, start, duration):
+                source = PreviewFrameSource(path, session_id, start, duration)
+                created.append(source)
+                return source
+
+            with patch("Dupsync.capture.session_manager.probe_video_duration", return_value=42.0), \
+                 patch("Dupsync.capture.session_manager.FileVideoSource", side_effect=create_source):
+                preview = file_preview(str(video), 12.5)
+
+        self.assertEqual(created[0].request, (video, "preview", 12.5, 1))
+        self.assertTrue(created[0].closed)
+        self.assertEqual((preview["width"], preview["height"], preview["video_duration"]), (20, 12, 42.0))
+        self.assertTrue(base64.b64decode(preview["image"].split(",", 1)[1]).startswith(b"\xff\xd8"))
+
     def test_persistent_pause_stops_at_next_frame_without_losing_position(self):
         with tempfile.TemporaryDirectory() as temp_dir:
             video = Path(temp_dir) / "synthetic.webm"

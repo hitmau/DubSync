@@ -18,7 +18,7 @@ from ..app.settings import load_settings
 from ..database.models import SessionRecord
 from ..providers.omnivoice import OmniVoiceError, OmniVoiceProvider
 from ..projects.context import current_project_id, reset_project_context, set_project_context
-from .audio import ALLOWED_AUDIO_SUFFIXES, MAX_REFERENCE_BYTES, apply_voice_effect, data_path, extract_video_audio, normalize_reference, wav_duration_ms
+from .audio import ALLOWED_AUDIO_SUFFIXES, MAX_REFERENCE_BYTES, apply_voice_effect, audio_media_type, data_path, extract_video_audio, normalize_reference, wav_duration_ms
 from .service import DubbingError, DubbingService, new_id
 from .voice_design import validate_voice_design
 
@@ -247,7 +247,7 @@ def create_router(service: DubbingService, worker, docker, auto_publish_callback
 
     @router.get("/lines")
     def lines(session_id: str | None = None,
-              status: str = Query(default="not-discarded", pattern=r"^(all|not-discarded|eligible|pending|discarded|without-take|review|approved|error)$"),
+              status: str = Query(default="not-discarded", pattern=r"^(all|not-discarded|eligible|pending|redub-pending|discarded|without-take|review|approved|error)$"),
               character_id: str | None = None,
               q: str = Query(default="", max_length=200)):
         return {"items": service.list_lines(session_id, status, character_id, q)}
@@ -453,6 +453,26 @@ def create_router(service: DubbingService, worker, docker, auto_publish_callback
             raise HTTPException(error.status_code or 503,
                                 {"code": error.code, "message": str(error)}) from error
 
+    @router.get("/voice-profiles/{voice_profile_id}/reference-audio")
+    def play_voice_reference(voice_profile_id: str):
+        """Stream the reference sample a voice profile clones, so it can be auditioned."""
+        try:
+            profile = service.profile(voice_profile_id)
+            character = profile.get("character") or {}
+            if character.get("project_id") and character["project_id"] != service.project_id:
+                raise DubbingError("voice_profile_not_found", "Perfil de voz não encontrado.", 404)
+            reference = profile.get("reference") or {}
+            for key in ("normalized_path", "original_path"):
+                if reference.get(key):
+                    path = data_path(service.data_root, reference[key])
+                    if path.is_file():
+                        return FileResponse(path, media_type=audio_media_type(path), filename=path.name,
+                                            content_disposition_type="inline",
+                                            headers={"Cache-Control": "private, no-store"})
+            raise DubbingError("voice_reference_missing", "Este perfil ainda não tem um áudio de referência.", 404)
+        except DubbingError as error:
+            _raise_dubbing_error(error)
+
     @router.get("/voice-profiles/{voice_profile_id}/design-candidates")
     def list_voice_design_candidates(voice_profile_id: str, limit: int = Query(default=100, ge=1, le=500)):
         try:
@@ -634,9 +654,24 @@ def create_router(service: DubbingService, worker, docker, auto_publish_callback
         except DubbingError as error:
             _raise_dubbing_error(error)
 
+    def _claim_worker_for_project():
+        """Point the TTS worker at this project when it is not busy with another project's queue."""
+        current = worker.project_scope
+        if current == service.project_id:
+            return
+        if current and worker.active_job.is_set():
+            return
+        if current and service.has_queued_jobs(current):
+            return
+        try:
+            worker.set_project_scope(service.project_id)
+        except RuntimeError:
+            pass
+
     @router.post("/lines/{line_id}/takes", status_code=202)
     def create_take(line_id: str, body: TakeBody):
         try:
+            _claim_worker_for_project()
             return service.create_take(line_id, body.occurrence_id, body.voice_profile_id,
                                       body.instruct, body.speed, body.manual_override,
                                       body.generation_settings.model_dump(exclude_none=True))
@@ -646,6 +681,7 @@ def create_router(service: DubbingService, worker, docker, auto_publish_callback
     @router.post("/batch", status_code=202)
     def enqueue_batch(body: BatchBody):
         try:
+            _claim_worker_for_project()
             return service.enqueue_batch(body.session_id, body.ignore_missing, body.mode,
                                          body.occurrence_ids, body.character_id, body.session_ids)
         except DubbingError as error:
@@ -653,7 +689,13 @@ def create_router(service: DubbingService, worker, docker, auto_publish_callback
 
     @router.get("/queue")
     def queue_state(session_id: str | None = None, batch_id: str | None = None):
+        if service.has_queued_jobs(service.project_id):
+            _claim_worker_for_project()
         return {**service.queue_snapshot(session_id, batch_id), "paused": worker.is_paused()}
+
+    @router.get("/status-map")
+    def status_map():
+        return {**service.status_map(), "paused": worker.is_paused()}
 
     @router.post("/batches/{batch_id}/publish")
     def publish_completed_batch(batch_id: str):
@@ -673,10 +715,34 @@ def create_router(service: DubbingService, worker, docker, auto_publish_callback
 
     @router.post("/queue/{action}")
     def queue_action(action: str, session_id: str | None = None, batch_id: str | None = None):
+        if action == "stop-provider":
+            try:
+                worker.pause_provider()
+                result = docker.stop()
+                if result.get("message") == "Comando Docker já em execução.":
+                    raise RuntimeError("Outro comando do OmniVoice está em andamento. Tente novamente em instantes.")
+                return {"paused": True, "provider": result}
+            except (RuntimeError, OmniVoiceError, OSError) as error:
+                raise HTTPException(503, str(error)) from error
+        if action == "resume-provider":
+            try:
+                if worker.active_job.is_set():
+                    raise RuntimeError("A interrupção da fala ainda está terminando. Aguarde alguns segundos e tente novamente.")
+                worker.set_project_scope(service.project_id)
+                result = docker.start()
+                if result.get("message") == "Comando Docker já em execução.":
+                    raise RuntimeError("Outro comando do OmniVoice está em andamento. Tente novamente em instantes.")
+                worker.resume_provider()
+                return {"paused": False, "provider": result}
+            except (RuntimeError, OmniVoiceError, OSError) as error:
+                raise HTTPException(503, str(error)) from error
         if action == "pause":
             worker.pause()
             return {"paused": True}
         if action == "resume":
+            if worker.provider_stop_marker.exists():
+                raise HTTPException(409, "Use Retomar no cabeçalho para iniciar o OmniVoice e a fila.")
+            worker.set_project_scope(service.project_id)
             worker.resume()
             return {"paused": False}
         if action == "retry-errors":
@@ -709,7 +775,7 @@ def create_router(service: DubbingService, worker, docker, auto_publish_callback
     def take_audio(take_id: str):
         try:
             path = service.audio_file(take_id)
-            return FileResponse(path, media_type="audio/wav", filename=f"{take_id}.wav",
+            return FileResponse(path, media_type=audio_media_type(path), filename=f"{take_id}{path.suffix}",
                                 content_disposition_type="inline")
         except DubbingError as error:
             _raise_dubbing_error(error)

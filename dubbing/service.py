@@ -11,7 +11,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
-from sqlalchemy import func, select
+from sqlalchemy import and_, case, func, or_, select
 
 from ..capture.video_plan import build_video_plan, estimated_block_total
 from ..database.models import (
@@ -44,6 +44,12 @@ DEFAULT_GENERATION_SETTINGS = {
     "pad_duration": 0.1, "fade_duration": 0.1,
     "audio_chunk_duration": 15.0, "audio_chunk_threshold": 30.0,
 }
+PENDING_GENERATION_TAKE_STATUSES = {"cancelled", "error", "rejected", "superseded"}
+
+
+def needs_generation(item: dict) -> bool:
+    takes = item.get("takes") or []
+    return not takes or str(takes[0].get("status") or "") in PENDING_GENERATION_TAKE_STATUSES
 
 
 def normalize_generation_settings(value: object) -> dict:
@@ -187,6 +193,7 @@ class DubbingService:
                 SessionRecord, SessionRecord.session_id == EventRecord.session_id).where(
                 SessionRecord.project_id == self.project_id,
                 EventRecord.review_status != "merged", EventRecord.merged_into.is_(None),
+                EventRecord.segment_id != "gtav_catalog",
             ).order_by(EventRecord.created_at, EventRecord.sequence)).all()
             for event in events:
                 existing_links = db.scalars(select(CaptureLink).where(
@@ -327,7 +334,23 @@ class DubbingService:
                         line.dub_text = current_dub_text
                     line.editorial_status = event.review_status
                 if sync_character:
-                    line.character_id = target_character.character_id if target_character else None
+                    if target_character is not None:
+                        line.character_id = target_character.character_id
+                    elif not legacy:
+                        # Projects without ROI characters (e.g. subtitles read from game files)
+                        # name the speaker directly; match it to a Dubbing character and never
+                        # drop an existing assignment just because no ROI profile exists.
+                        name_key = normalize_text(event.character or "")
+                        if name_key:
+                            match = next((character for character in db.scalars(select(DubbingCharacter).where(
+                                DubbingCharacter.project_id == self.project_id,
+                                DubbingCharacter.active.is_(True))).all()
+                                if name_key in {normalize_text(character.name), normalize_text(character.display_name or "")}),
+                                None)
+                            if match is not None:
+                                line.character_id = match.character_id
+                    else:
+                        line.character_id = None
                 if sync_emotion:
                     line.emotion = event.emotion
                 line.updated_at = now
@@ -342,16 +365,26 @@ class DubbingService:
             rows = db.scalars(select(SessionRecord).where(
                 SessionRecord.project_id == self.project_id,
             ).order_by(SessionRecord.created_at.desc())).all()
+            session_counts = dict(db.execute(
+                select(CaptureLink.session_id, func.count(CaptureLink.capture_link_id))
+                .join(SessionRecord, SessionRecord.session_id == CaptureLink.session_id)
+                .where(SessionRecord.project_id == self.project_id)
+                .group_by(CaptureLink.session_id)
+            ).all())
             grouped: dict[str, list[dict]] = defaultdict(list)
             for row in rows:
-                count = db.scalar(select(func.count(CaptureLink.capture_link_id)).where(
-                    CaptureLink.session_id == row.session_id,
-                )) or 0
+                count = session_counts.get(row.session_id, 0)
                 item = {
                     "session_id": row.session_id, "source_type": row.source_type, "state": row.state,
                     "source_start": row.source_start, "duration": row.requested_duration,
                     "language": row.language, "created_at": json_value(row.created_at), "line_count": int(count),
                     "config_json": row.config_json or {}, "source_uri": row.source_uri,
+                    "catalog_name": (row.config_json or {}).get("table"),
+                    "catalog_only": bool((row.config_json or {}).get("catalog_only")),
+                    "story_ordered": bool((row.config_json or {}).get("story_ordered")),
+                    "chronology_status": (row.config_json or {}).get("chronology_status"),
+                    "chronology_partial": bool((row.config_json or {}).get("chronology_partial")),
+                    "production_requires_order": bool((row.config_json or {}).get("production_requires_order")),
                 }
                 grouped[self._video_identity(item)].append(item)
 
@@ -359,6 +392,8 @@ class DubbingService:
             chain_totals: dict[str, int] = {}
             visited_roots: set[str] = set()
             for item in all_items:
+                if (item["config_json"] or {}).get("catalog_only"):
+                    continue
                 plan = build_video_plan([dict(value) for value in all_items], item["session_id"])
                 chain = plan["sessions"]
                 if not chain or chain[0]["session_id"] in visited_roots:
@@ -393,7 +428,10 @@ class DubbingService:
                     item.pop("config_json", None)
                     item.pop("source_uri", None)
 
-            return [item for group in grouped.values() for item in group]
+            return sorted([item for group in grouped.values() for item in group], key=lambda item: (
+                0 if item["story_ordered"] else 1,
+                item["block_index"] if item["story_ordered"] else 0,
+            ))
 
     def overview(self, session_id: str | None = None) -> dict:
         with self.store.Session() as db:
@@ -429,6 +467,21 @@ class DubbingService:
                        (DialogueLine.character_id.is_(None) | VoiceProfile.voice_profile_id.is_(None)))
                 .group_by(DialogueLine.character_id)
             ).all()
+            latest_take = (select(AudioTake.occurrence_id.label("occurrence_id"),
+                                  func.max(AudioTake.version).label("version"))
+                           .group_by(AudioTake.occurrence_id).subquery())
+            pending_redub = db.scalar(
+                select(func.count(func.distinct(DialogueOccurrence.occurrence_id)))
+                .join(DialogueLine, DialogueLine.line_id == DialogueOccurrence.line_id)
+                .join(CaptureLink, CaptureLink.occurrence_id == DialogueOccurrence.occurrence_id)
+                .outerjoin(latest_take, latest_take.c.occurrence_id == DialogueOccurrence.occurrence_id)
+                .outerjoin(AudioTake, and_(AudioTake.occurrence_id == DialogueOccurrence.occurrence_id,
+                                           AudioTake.version == latest_take.c.version))
+                .where(CaptureLink.session_id == chosen_session if chosen_session else True,
+                       DialogueLine.editorial_status.in_(("accepted", "corrected")),
+                       or_(latest_take.c.version.is_(None),
+                           AudioTake.status.in_(PENDING_GENERATION_TAKE_STATUSES)))
+            ) or 0
             total = sum(editorial.values())
             eligible = editorial["accepted"] + editorial["corrected"]
             return {
@@ -438,6 +491,7 @@ class DubbingService:
                 "summary": {
                     "total": total, "eligible": eligible,
                     "pending": editorial["pending"], "discarded": editorial["discarded"],
+                    "redub_pending": int(pending_redub),
                     "generated": sum(take_counts[key] for key in ("generated", "publishing", "ready", "approved", "review")),
                     "review": take_counts["generated"] + take_counts["publishing"] + take_counts["review"],
                     "approved": take_counts["ready"] + take_counts["approved"],
@@ -454,12 +508,17 @@ class DubbingService:
                 DubbingCharacter.project_id == self.project_id,
             ).order_by(DubbingCharacter.active.desc(), DubbingCharacter.display_name)).all()
             result = []
+            # Projects whose subtitles were read from the game files (no Capture ROI)
+            # register their speakers directly as Dubbing characters.
+            catalog_project = not any(character.legacy_character_profile_id for character in rows)
             for character in rows:
                 legacy = (db.get(RoiCharacterRecord, character.legacy_character_profile_id)
                           if character.legacy_character_profile_id else None)
                 # Only characters registered in an active Capture ROI belong in Dubbing.
                 # Orphaned legacy records are hidden, not deleted, to preserve voice and take history.
-                if not legacy or not legacy.active or not character.active:
+                if not character.active:
+                    continue
+                if not catalog_project and (not legacy or not legacy.active):
                     continue
                 profiles = db.scalars(select(VoiceProfile).where(
                     VoiceProfile.character_id == character.character_id,
@@ -487,7 +546,8 @@ class DubbingService:
                                "sample_mp3_bytes": legacy.sample_mp3_bytes if legacy else None,
                                "sample_mp3_available": bool(legacy and legacy.sample_mp3_path),
                                "legacy_character_profile_id": character.legacy_character_profile_id,
-                               "roi_id": legacy.roi_id,
+                               "roi_id": legacy.roi_id if legacy else None,
+                               "catalog_character": legacy is None,
                                "voice_profiles": items,
                                "voice_status": "ready" if any(item["ready"] for item in items)
                                else "needs_review" if not character.name_verified else "no_voice"})
@@ -624,7 +684,8 @@ class DubbingService:
             )
         return bool(reference and reference.quality_status == "ready" and reference.normalized_path)
 
-    def _line_rows(self, db, session_id: str | list[str] | None = None):
+    def _line_rows(self, db, session_id: str | list[str] | None = None,
+                   line_id: str | None = None, occurrence_id: str | None = None):
         statement = (
             select(DialogueLine, DialogueOccurrence, CaptureLink, EventRecord, SessionRecord, DubbingCharacter)
             .join(DialogueOccurrence, DialogueOccurrence.line_id == DialogueLine.line_id)
@@ -633,17 +694,26 @@ class DubbingService:
             .join(SessionRecord, SessionRecord.session_id == CaptureLink.session_id)
             .outerjoin(DubbingCharacter, DubbingCharacter.character_id == DialogueLine.character_id)
             .where(DialogueLine.project_id == self.project_id)
-            .order_by(CaptureLink.source_start_time, EventRecord.sequence)
+            .order_by(case((SessionRecord.config_json["story_ordered"].as_boolean().is_(True), 0), else_=1),
+                      SessionRecord.config_json["mission_index"].as_integer(),
+                      SessionRecord.config_json["scene_index"].as_integer(),
+                      CaptureLink.source_start_time, EventRecord.sequence)
         )
         if isinstance(session_id, (list, tuple, set)):
             statement = statement.where(CaptureLink.session_id.in_(list(session_id) or [""]))
         elif session_id:
             statement = statement.where(CaptureLink.session_id == session_id)
+        if line_id:
+            statement = statement.where(DialogueLine.line_id == line_id)
+        if occurrence_id:
+            statement = statement.where(DialogueOccurrence.occurrence_id == occurrence_id)
         return db.execute(statement).all()
 
     def _conflicts(self, rows) -> dict[str, list[str]]:
         grouped = defaultdict(list)
         for line, occurrence, link, event, session, character in rows:
+            if (session.config_json or {}).get("catalog_only"):
+                continue
             normalized = normalize_text(line.dub_text or line.source_text)
             if not normalized:
                 continue
@@ -665,10 +735,12 @@ class DubbingService:
         return {key: sorted(set(value)) for key, value in result.items()}
 
     def list_lines(self, session_id: str | list[str] | None = None, status: str = "not-discarded",
-                   character_id: str | None = None, query: str = "") -> list[dict]:
+                   character_id: str | None = None, query: str = "", *,
+                   line_id: str | None = None, occurrence_id: str | None = None) -> list[dict]:
         with self.store.Session() as db:
-            rows = self._line_rows(db, session_id)
-            conflict_rows = self._line_rows(db) if session_id else rows
+            rows = self._line_rows(db, session_id, line_id, occurrence_id)
+            catalog_only = bool(rows) and all((row[4].config_json or {}).get("catalog_only") for row in rows)
+            conflict_rows = self._line_rows(db) if session_id and not catalog_only else rows
             conflicts = self._conflicts(conflict_rows)
             occurrence_ids = list({occurrence.occurrence_id for _, occurrence, *_ in rows})
             take_rows = db.scalars(select(AudioTake).where(
@@ -691,6 +763,11 @@ class DubbingService:
                 if status == "eligible" and line.editorial_status not in {"accepted", "corrected"}:
                     continue
                 if status == "pending" and line.editorial_status != "pending":
+                    continue
+                if status == "redub-pending" and (
+                    line.editorial_status not in {"accepted", "corrected"}
+                    or not needs_generation({"takes": takes})
+                ):
                     continue
                 if status == "discarded" and line.editorial_status != "discarded":
                     continue
@@ -721,6 +798,10 @@ class DubbingService:
                 result.append({
                     "line_id": line.line_id, "occurrence_id": occurrence.occurrence_id,
                     "capture_link_id": link.capture_link_id, "session_id": session.session_id,
+                    "catalog_only": bool((session.config_json or {}).get("catalog_only")),
+                    "narrative_order": (occurrence.condition_json or {}).get("narrative_order"),
+                    "production_order_required": bool((session.config_json or {}).get("production_requires_order")),
+                    "game_installation": (occurrence.condition_json or {}).get("game_installation"),
                     "source_start_time": link.source_start_time, "source_end_time": link.source_end_time,
                     "target_duration_ms": occurrence.target_duration_ms, "source_language": line.source_language,
                     "dub_language": line.dub_language, "source_text": line.source_text, "dub_text": line.dub_text,
@@ -742,8 +823,7 @@ class DubbingService:
             return result
 
     def line_detail(self, line_id: str, occurrence_id: str | None = None) -> dict:
-        rows = [item for item in self.list_lines(status="all") if item["line_id"] == line_id
-                and (occurrence_id is None or item["occurrence_id"] == occurrence_id)]
+        rows = self.list_lines(status="all", line_id=line_id, occurrence_id=occurrence_id)
         if not rows:
             raise DubbingError("line_not_found", "Fala/ocorrência não encontrada.", 404)
         primary = rows[0]
@@ -1246,6 +1326,11 @@ class DubbingService:
             occurrence = db.get(DialogueOccurrence, occurrence_id)
             if not line or not occurrence or occurrence.line_id != line_id:
                 raise DubbingError("line_not_found", "Fala ou ocorrência não encontrada.", 404)
+            source_session = db.scalar(select(SessionRecord).join(CaptureLink, CaptureLink.session_id == SessionRecord.session_id)
+                .where(CaptureLink.occurrence_id == occurrence_id).limit(1))
+            if (source_session and (source_session.config_json or {}).get("production_requires_order")
+                    and (occurrence.condition_json or {}).get("narrative_order", {}).get("status") != "verified"):
+                raise DubbingError("story_order_required", "Esta fala ainda não tem posição validada na história. Use os blocos de produção cronológica.", 409)
             if line.editorial_status not in {"accepted", "corrected"} and not override:
                 raise DubbingError("editorial_review_required", "Esta fala ainda não foi aprovada na Fase 1. Marque a liberação manual para continuar.", 409)
             character = db.get(DubbingCharacter, line.character_id) if line.character_id else None
@@ -1316,6 +1401,8 @@ class DubbingService:
     @staticmethod
     def _video_identity(session: dict) -> str:
         config = session.get("config_json") or {}
+        if config.get("catalog_only") and config.get("catalog_id"):
+            return f"catalog:{config['catalog_id']}"
         video_id = str(config.get("video_id") or "").strip()
         url = str(config.get("url") or session.get("source_uri") or "")
         if not video_id and url:
@@ -1397,6 +1484,11 @@ class DubbingService:
             raise DubbingError("invalid_batch_mode", "Escolha um escopo válido para a geração em lote.")
         batch_sessions = ([session_id] if mode != "video_character" else
                           self._validate_video_session_ids(session_id, session_ids))
+        for source_id in batch_sessions:
+            source = self.store.session(source_id)
+            config = (source or {}).get("config_json") or {}
+            if config.get("production_requires_order") and not config.get("story_ordered"):
+                raise DubbingError("story_order_required", "O catálogo não segue a história. Selecione um bloco de produção cronológica antes de gerar.", 409)
         all_lines = self.list_lines(session_id=batch_sessions if mode == "video_character" else session_id,
                                     status="all", character_id=character_id if mode == "video_character" else None)
         if mode == "video_character":
@@ -1411,11 +1503,11 @@ class DubbingService:
             candidates_before_status = [row for row in eligible if row["character_id"] == character_id]
             candidates = []
             for row in candidates_before_status:
-                statuses = {str(take.get("status") or "") for take in row.get("takes", [])}
-                if statuses & {"review", "generated", "publishing", "ready", "approved", "publish_error", "completed"}:
-                    already_done += 1
-                elif statuses & {"queued", "generating"}:
+                latest_status = str((row.get("takes") or [{}])[0].get("status") or "")
+                if latest_status in {"queued", "generating"}:
                     already_active += 1
+                elif not needs_generation(row):
+                    already_done += 1
                 else:
                     candidates.append(row)
         else:
@@ -1432,10 +1524,15 @@ class DubbingService:
         elif mode == "video_character" and not character_id:
             raise DubbingError("batch_character_required", "Selecione um personagem antes de gerar todos os blocos do vídeo.")
         elif mode == "pending":
-            candidates = [row for row in eligible if not row["take_count"]]
+            candidates = [row for row in eligible if needs_generation(row)]
         else:
             if mode != "video_character":
                 candidates = eligible
+        if any(row.get("production_order_required") for row in candidates):
+            if any((row.get("narrative_order") or {}).get("status") != "verified" for row in candidates):
+                raise DubbingError("story_order_required", "Há falas sem posição validada na história neste lote.", 409)
+            candidates.sort(key=lambda row: tuple((row.get("narrative_order") or {}).get(key, 0)
+                for key in ("mission_index", "scene_index", "line_index")))
         if not candidates:
             return {"requires_resolution": False, "eligible": 0, "missing": [], "ready": 0,
                     "queued": 0, "batch_id": None, "mode": mode,
@@ -1485,6 +1582,84 @@ class DubbingService:
         return set(db.scalars(select(CaptureLink.occurrence_id).where(
             CaptureLink.session_id == session_id,
         )).all())
+
+    def status_map(self) -> dict:
+        """Compact read-only snapshot for the desktop status card."""
+        import shutil
+        with self.store.Session() as db:
+            story_sessions = db.scalars(select(SessionRecord.session_id).where(
+                SessionRecord.project_id == self.project_id,
+                SessionRecord.config_json["story_ordered"].as_boolean().is_(True))).all()
+        if story_sessions:
+            points, counts, errors = [], Counter(), []
+            story_lines = self.list_lines(session_id=story_sessions, status="not-discarded")
+            take_ids = [row["takes"][0]["take_id"] for row in story_lines if row["takes"]]
+            with self.store.Session() as db:
+                jobs = db.scalars(select(TtsJob).where(TtsJob.take_id.in_(take_ids or [""]))
+                    .order_by(TtsJob.queued_at.desc())).all()
+                jobs_by_take = {}
+                for job in jobs: jobs_by_take.setdefault(job.take_id, model_dict(job))
+            for sequence, row in enumerate(story_lines, 1):
+                take = next(iter(row["takes"]), {})
+                status = take.get("status", "pending")
+                status = "ready" if status in {"approved", "ready"} else "publishing" if status in {"generated", "publishing", "review"} else status
+                counts[status] += 1
+                points.append([sequence, status, row["character_name"], take.get("text_used") or row["dub_text"],
+                    None, None, take.get("actual_duration_ms") or row["target_duration_ms"], take.get("error_message") or "",
+                    row["source_text"], row["occurrence_id"], row["session_id"]])
+                if status in {"error", "publish_error", "generating"}:
+                    job = jobs_by_take.get(take.get("take_id"), {})
+                    errors.append({"job_id": job.get("job_id"), "sequence": sequence,
+                        "text": take.get("text_used") or row["dub_text"], "status": status,
+                        "attempt": job.get("attempt", 0), "max_attempts": job.get("max_attempts", 3),
+                        "finished_at": job.get("finished_at"), "reason": job.get("error_message") or take.get("error_message") or ""})
+            return {"batch_id": None, "order_scope": "story", "project_name": self.project().get("name"),
+                    "points": points, "errors": errors, "counts": dict(counts), "mapped_blocks": len(story_sessions),
+                    "free_gib": round(shutil.disk_usage(self.data_root).free / 2**30, 2)}
+        with self.store.Session() as db:
+            latest = db.scalar(select(TtsJob.batch_id).join(AudioTake, AudioTake.take_id == TtsJob.take_id)
+                .join(DialogueLine, DialogueLine.line_id == AudioTake.line_id)
+                .where(DialogueLine.project_id == self.project_id, TtsJob.batch_id.is_not(None))
+                .order_by(TtsJob.queued_at.desc()).limit(1))
+            if not latest:
+                return {"batch_id": None, "points": [], "errors": [], "counts": {}, "free_gib": round(shutil.disk_usage(self.data_root).free / 2**30, 2)}
+            rows = db.execute(select(TtsJob, AudioTake, DialogueOccurrence, DialogueLine, DubbingCharacter)
+                .join(AudioTake, AudioTake.take_id == TtsJob.take_id)
+                .join(DialogueLine, DialogueLine.line_id == AudioTake.line_id)
+                .join(DialogueOccurrence, DialogueOccurrence.occurrence_id == AudioTake.occurrence_id)
+                .outerjoin(DubbingCharacter, DubbingCharacter.character_id == DialogueLine.character_id)
+                .where(DialogueLine.project_id == self.project_id, TtsJob.batch_id == latest)
+                .order_by(DialogueOccurrence.local_sequence, TtsJob.queued_at)).all()
+            occurrence_ids = [occurrence.occurrence_id for _job, _take, occurrence, _line, _character in rows]
+            capture_times = {}
+            if occurrence_ids:
+                links = db.execute(select(CaptureLink).where(CaptureLink.occurrence_id.in_(occurrence_ids))
+                    .order_by(CaptureLink.is_primary.desc(), CaptureLink.created_at.desc())).scalars()
+                for link in links:
+                    capture_times.setdefault(link.occurrence_id,
+                                             [link.source_start_time, link.source_end_time, link.session_id])
+            points, errors = [], []
+            counts = Counter()
+            for job, take, occurrence, line, character in rows:
+                status = ("ready" if take.status in {"ready", "approved"} else
+                          "publish_error" if take.status == "publish_error" else
+                          "publishing" if take.status in {"generated", "publishing", "review"} else job.status)
+                counts[status] += 1
+                capture_start, capture_end, session_id = capture_times.get(
+                    occurrence.occurrence_id, [None, None, None])
+                points.append([occurrence.local_sequence, status, character.display_name if character else "Sem personagem",
+                               take.text_used or line.dub_text, capture_start, capture_end,
+                               take.actual_duration_ms or take.target_duration_ms or occurrence.target_duration_ms,
+                               job.error_message or take.error_message or "", line.source_text,
+                               occurrence.occurrence_id, session_id])
+                if status in {"error", "publish_error", "generating"}:
+                    errors.append({"job_id": job.job_id, "sequence": occurrence.local_sequence,
+                                   "text": take.text_used, "status": status,
+                                   "attempt": job.attempt, "max_attempts": job.max_attempts,
+                                   "finished_at": json_value(job.finished_at),
+                                   "reason": job.error_message or take.error_message or ""})
+            return {"batch_id": latest, "points": points, "errors": errors, "counts": dict(counts),
+                    "free_gib": round(shutil.disk_usage(self.data_root).free / 2**30, 2)}
 
     def queue_snapshot(self, session_id: str | None = None, batch_id: str | None = None) -> dict:
         with self.store.Session() as db:
@@ -1613,6 +1788,7 @@ class DubbingService:
             jobs = db.scalars(statement).all()
             for job in jobs:
                 job.status = "queued"
+                job.priority = max(job.priority, 100)
                 job.attempt = 0
                 job.started_at = None
                 job.finished_at = None
@@ -1657,10 +1833,14 @@ class DubbingService:
         # free-form instructions to the model.
         return ""
 
-    def next_queued_job(self, worker_id: str) -> dict | None:
+    def next_queued_job(self, worker_id: str, project_id: str | None = None) -> dict | None:
         with self.store.Session.begin() as db:
-            job = db.scalar(select(TtsJob).where(TtsJob.status == "queued")
-                            .order_by(TtsJob.priority.desc(), TtsJob.queued_at).limit(1))
+            statement = select(TtsJob).where(TtsJob.status == "queued")
+            if project_id:
+                statement = (statement.join(AudioTake, AudioTake.take_id == TtsJob.take_id)
+                             .join(DialogueLine, DialogueLine.line_id == AudioTake.line_id)
+                             .where(DialogueLine.project_id == project_id))
+            job = db.scalar(statement.order_by(TtsJob.priority.desc(), TtsJob.queued_at).limit(1))
             if not job:
                 return None
             now = utc_now()
@@ -1686,9 +1866,14 @@ class DubbingService:
                 "reference_path": str(data_path(self.data_root, reference.normalized_path)) if reference else None,
             }
 
-    def has_queued_jobs(self) -> bool:
+    def has_queued_jobs(self, project_id: str | None = None) -> bool:
         with self.store.Session() as db:
-            return db.scalar(select(TtsJob.job_id).where(TtsJob.status == "queued").limit(1)) is not None
+            statement = select(TtsJob.job_id).where(TtsJob.status == "queued")
+            if project_id:
+                statement = (statement.join(AudioTake, AudioTake.take_id == TtsJob.take_id)
+                             .join(DialogueLine, DialogueLine.line_id == AudioTake.line_id)
+                             .where(DialogueLine.project_id == project_id))
+            return db.scalar(statement.limit(1)) is not None
 
     def set_provider_job(self, job_id: str, provider_job_id: str):
         with self.store.Session.begin() as db:
@@ -1742,10 +1927,35 @@ class DubbingService:
             return {"status": job.status, "attempt": job.attempt,
                     "max_attempts": job.max_attempts, "error": safe_message}
 
-    def interrupt_jobs(self):
+    def requeue_interrupted_job(self, job_id: str) -> None:
+        """Return an interrupted in-flight job to the queue without consuming a retry."""
+        with self.store.Session.begin() as db:
+            job = db.get(TtsJob, job_id)
+            if not job or job.status != "generating":
+                return
+            job.status = "queued"
+            job.attempt = max(0, job.attempt - 1)
+            job.started_at = job.finished_at = None
+            job.worker_id = job.provider_job_id = job.error_message = None
+            take = db.get(AudioTake, job.take_id)
+            if take:
+                take.status = "queued"
+                take.error_message = None
+
+    def interrupt_jobs(self, requeue: bool = False):
         with self.store.Session.begin() as db:
             jobs = db.scalars(select(TtsJob).where(TtsJob.status == "generating")).all()
             for job in jobs:
+                if requeue:
+                    job.status = "queued"
+                    job.attempt = max(0, job.attempt - 1)
+                    job.started_at = job.finished_at = None
+                    job.worker_id = job.provider_job_id = job.error_message = None
+                    take = db.get(AudioTake, job.take_id)
+                    if take:
+                        take.status = "queued"
+                        take.error_message = None
+                    continue
                 job.status = "error"
                 job.finished_at = utc_now()
                 job.error_message = "Servidor reiniciado durante a geração; crie outro take para tentar novamente."
@@ -1767,7 +1977,7 @@ class DubbingService:
             raise DubbingError("invalid_review_action", "Ação de revisão inválida.")
         with self.store.Session.begin() as db:
             take = db.get(AudioTake, take_id)
-            if not take or take.status not in {"review", "generated", "approved", "rejected"}:
+            if not take or take.status not in {"review", "generated", "approved", "rejected", "publish_error"}:
                 raise DubbingError("take_not_reviewable", "Este take ainda não está disponível para revisão.", 409)
             now = utc_now()
             if action == "approve":
@@ -1911,5 +2121,8 @@ class DubbingService:
                 raise DubbingError("audio_missing", "O arquivo master não foi encontrado no volume do projeto.", 404)
             return path
 
-    def project_audio_path(self, occurrence_id: str, take_id: str) -> Path:
-        return self.project_data_root / "audio" / re.sub(r"[^A-Za-z0-9_-]", "_", occurrence_id) / f"{take_id}.wav"
+    def project_audio_path(self, occurrence_id: str, take_id: str, extension: str = ".wav") -> Path:
+        suffix = str(extension or ".wav").strip().lower()
+        if suffix not in {".wav", ".flac"}:
+            raise ValueError("Formato de master de áudio inválido.")
+        return self.project_data_root / "audio" / re.sub(r"[^A-Za-z0-9_-]", "_", occurrence_id) / f"{take_id}{suffix}"

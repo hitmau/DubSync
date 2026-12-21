@@ -3,14 +3,19 @@ from __future__ import annotations
 import uuid
 import re
 import secrets
+import json
+import os
+import shutil
 from datetime import datetime, timezone
 from pathlib import Path
+from urllib.parse import parse_qs, urlparse
 
 from sqlalchemy import and_, case, create_engine, delete, func, inspect, or_, select, text
 from sqlalchemy.orm import sessionmaker
 from rapidfuzz.fuzz import ratio, token_set_ratio
 
-from ..events.dedup import equivalent_observation
+from ..events.dedup import equivalent_observation, same_live_subtitle
+from ..events.dialogue_matching import best_dialogue_match
 from ..events.normalize import normalize_text
 from ..events.replacements import clean_replacement_rules
 from ..projects.context import scoped_project_id
@@ -18,7 +23,7 @@ from .models import (
     AudioTake, AudioTakeReview, Base, CaptureLink, DialogueLine, DialogueOccurrence,
     CaptureTraversal, DubbingCharacter, DubbingProject, EventRecord, FineSweepRun,
     ProjectTextReplacementSettings, ReviewRecord, RoiCharacterRecord, RuntimeTestItem,
-    SessionRecord, TimelineMarker, TtsJob,
+    ProjectVideoRecord, SessionRecord, TimelineMarker, TtsJob,
 )
 
 
@@ -46,6 +51,11 @@ def utc_now() -> datetime:
 
 
 class DubSyncStore:
+    # The live game source pauses its source clock while the app is stopped. A
+    # short allowance covers detector stabilization after resume while keeping
+    # a later, repeated line from reconnecting to an older occurrence.
+    _MAX_RUNTIME_RESUME_GAP_SECONDS = 3.0
+
     def __init__(self, path: Path) -> None:
         path.parent.mkdir(parents=True, exist_ok=True)
         self.engine = create_engine(f"sqlite:///{path.as_posix()}", connect_args={"check_same_thread": False})
@@ -104,8 +114,8 @@ class DubSyncStore:
                                     "error='Servidor reiniciado durante o pente fino.' "
                                     "WHERE state='running'"))
             current_version = int(connection.exec_driver_sql("PRAGMA user_version").scalar_one())
-            if current_version > 9:
-                raise RuntimeError(f"Schema DubSync v{current_version} é mais novo que esta aplicação (v9).")
+            if current_version > 12:
+                raise RuntimeError(f"Schema DubSync v{current_version} é mais novo que esta aplicação (v12).")
             if current_version < 2:
                 tables = set(inspect(self.engine).get_table_names())
                 required = {"capture_sessions", "dialogue_events", "review_history", "roi_characters",
@@ -231,6 +241,189 @@ class DubSyncStore:
                     "INSERT OR IGNORE INTO schema_migrations(version,name,applied_at) "
                     "VALUES (9,'voice_profile_default_direction',:applied_at)"), {"applied_at": utc_now()})
                 connection.exec_driver_sql("PRAGMA user_version=9")
+                current_version = 9
+            if current_version < 10:
+                session_columns = {column["name"] for column in inspect(self.engine).get_columns("capture_sessions")}
+                if "project_video_id" not in session_columns:
+                    connection.execute(text(
+                        "ALTER TABLE capture_sessions ADD COLUMN project_video_id VARCHAR(48) "
+                        "REFERENCES project_videos(project_video_id)"))
+                connection.execute(text(
+                    "CREATE INDEX IF NOT EXISTS ix_capture_sessions_project_video_id "
+                    "ON capture_sessions(project_video_id)"))
+                self._backfill_project_videos(connection)
+                connection.execute(text(
+                    "INSERT OR IGNORE INTO schema_migrations(version,name,applied_at) "
+                    "VALUES (10,'persistent_project_video_sequence',:applied_at)"),
+                    {"applied_at": utc_now()})
+                connection.exec_driver_sql("PRAGMA user_version=10")
+                current_version = 10
+            if current_version < 11:
+                connection.execute(text(
+                    "INSERT OR IGNORE INTO schema_migrations(version,name,applied_at) "
+                    "VALUES (11,'gtav_audio_asset_inventory',:applied_at)"),
+                    {"applied_at": utc_now()})
+                connection.exec_driver_sql("PRAGMA user_version=11")
+                current_version = 11
+            if current_version < 12:
+                connection.execute(text(
+                    "INSERT OR IGNORE INTO schema_migrations(version,name,applied_at) "
+                    "VALUES (12,'gtav_audio_rel_record_inventory',:applied_at)"),
+                    {"applied_at": utc_now()})
+                connection.exec_driver_sql("PRAGMA user_version=12")
+
+    @staticmethod
+    def _legacy_video_identity(source_type: str, source_uri: str, config: dict) -> tuple[str, str]:
+        video_id = str(config.get("video_id") or "").strip()
+        url = str((config.get("source_origin") or {}).get("url") or config.get("url") or
+                  (source_uri if source_type == "youtube" else ""))
+        if not video_id and url:
+            parsed = urlparse(url)
+            video_id = (parse_qs(parsed.query).get("v") or [""])[0]
+            if not video_id and parsed.hostname in {"youtu.be", "www.youtu.be"}:
+                video_id = parsed.path.strip("/").split("/")[0]
+        if video_id:
+            return f"youtube:{video_id}", url or source_uri
+        path = str(config.get("downloaded_path") or config.get("path") or
+                   (source_uri if source_type == "file" else "")).strip()
+        if path:
+            try:
+                path = os.path.normcase(str(Path(path).expanduser().resolve(strict=False)))
+            except (OSError, RuntimeError):
+                path = os.path.normcase(os.path.abspath(path))
+            return f"file:{path}", path
+        return f"session:{source_uri}", source_uri
+
+    def _backfill_project_videos(self, connection) -> None:
+        """Create ordered video rows for legacy capture chains without rewriting event data."""
+        rows = connection.execute(text(
+            "SELECT session_id, project_id, source_type, source_uri, source_start, requested_duration, "
+            "state, config_json, created_at FROM capture_sessions "
+            "WHERE source_type IN ('file','youtube') ORDER BY project_id, created_at, session_id"
+        )).mappings().all()
+        by_project: dict[str, list[dict]] = {}
+        for raw in rows:
+            try:
+                config = raw["config_json"] if isinstance(raw["config_json"], dict) else json.loads(raw["config_json"] or "{}")
+            except (TypeError, json.JSONDecodeError):
+                config = {}
+            item = dict(raw)
+            item["config_json"] = config if isinstance(config, dict) else {}
+            by_project.setdefault(str(item["project_id"] or "replaced"), []).append(item)
+
+        for project_id, project_rows in by_project.items():
+            by_id = {item["session_id"]: item for item in project_rows}
+            children: dict[str, list[dict]] = {}
+            roots: list[dict] = []
+            for item in project_rows:
+                parent_id = str(item["config_json"].get("previous_session_id") or "")
+                if parent_id in by_id:
+                    children.setdefault(parent_id, []).append(item)
+                else:
+                    roots.append(item)
+            for group in children.values():
+                group.sort(key=lambda item: (str(item.get("created_at") or ""), item["session_id"]))
+            roots.sort(key=lambda item: (str(item.get("created_at") or ""), item["session_id"]))
+            next_order = 1
+            visited: set[str] = set()
+
+            for root in roots:
+                chain: list[dict] = []
+                current = root
+                while current and current["session_id"] not in visited:
+                    chain.append(current)
+                    visited.add(current["session_id"])
+                    candidates = [child for child in children.get(current["session_id"], [])
+                                  if child["session_id"] not in visited]
+                    current = candidates[-1] if candidates else None
+                sectors: list[dict] = []
+                for item in chain:
+                    config = item["config_json"]
+                    identity, source_uri = self._legacy_video_identity(
+                        item["source_type"], item["source_uri"], config)
+                    if sectors and sectors[-1]["source_key"] == identity:
+                        sector = sectors[-1]
+                        sector["sessions"].append(item)
+                        sector["duration"] = max(sector["duration"], float(config.get("video_duration") or 0))
+                        continue
+                    sectors.append({
+                        "source_key": identity, "source_uri": source_uri,
+                        "source_type": item["source_type"], "sessions": [item],
+                        "duration": float(config.get("video_duration") or 0),
+                        "block_duration": float(config.get("block_duration_requested") or 1200),
+                    })
+                for sector_index, sector in enumerate(sectors, start=1):
+                    sessions = sector["sessions"]
+                    first = sessions[0]
+                    first_config = first["config_json"]
+                    title = str(first_config.get("video_title") or "").strip()
+                    if not title:
+                        title = Path(sector["source_uri"]).stem if sector["source_type"] == "file" else sector["source_uri"]
+                    video_id = "VID_" + uuid.uuid4().hex[:20].upper()
+                    status = "complete" if all(item["state"] == "complete" for item in sessions) else "ready"
+                    connection.execute(text(
+                        "INSERT INTO project_videos (project_video_id,project_id,sequence_number,title,source_type,"
+                        "source_uri,source_key,duration_seconds,block_duration_seconds,first_session_id,status,"
+                        "metadata_json,created_at,updated_at) VALUES (:id,:project,:sequence,:title,:source_type,"
+                        ":source_uri,:source_key,:duration,:block_duration,:first_session,:status,:metadata,:created,:updated)"
+                    ), {"id": video_id, "project": project_id, "sequence": next_order, "title": title[:240],
+                        "source_type": sector["source_type"], "source_uri": sector["source_uri"],
+                        "source_key": sector["source_key"], "duration": sector["duration"] or None,
+                        "block_duration": sector["block_duration"], "first_session": first["session_id"],
+                        "status": status, "metadata": json.dumps({"legacy_backfill": True,
+                                                                     "sector_index": sector_index}),
+                        "created": first["created_at"], "updated": first["created_at"]})
+                    for session in sessions:
+                        connection.execute(text(
+                            "UPDATE capture_sessions SET project_video_id=:video_id WHERE session_id=:session_id"
+                        ), {"video_id": video_id, "session_id": session["session_id"]})
+                    next_order += 1
+
+                final_sector = sectors[-1] if sectors else None
+                if not final_sector:
+                    continue
+                last_session = final_sector["sessions"][0]
+                pending = last_session["config_json"].get("planned_next_video") or {}
+                pending_path = str(pending.get("path") or "").strip()
+                if pending_path:
+                    pending_key, source_uri = self._legacy_video_identity("file", pending_path, pending)
+                    video_id = "VID_" + uuid.uuid4().hex[:20].upper()
+                    connection.execute(text(
+                        "INSERT INTO project_videos (project_video_id,project_id,sequence_number,title,source_type,"
+                        "source_uri,source_key,duration_seconds,block_duration_seconds,first_session_id,status,"
+                        "metadata_json,created_at,updated_at) VALUES (:id,:project,:sequence,:title,'file',:source_uri,"
+                        ":source_key,:duration,:block_duration,NULL,'planned',:metadata,:created,:updated)"
+                    ), {"id": video_id, "project": project_id, "sequence": next_order,
+                        "title": Path(source_uri).stem[:240], "source_uri": source_uri, "source_key": pending_key,
+                        "duration": float(pending.get("duration") or 0) or None,
+                        "block_duration": float(pending.get("block_duration_seconds") or 1200),
+                        "metadata": json.dumps({"legacy_backfill": True, "planned": True}),
+                        "created": root["created_at"], "updated": root["created_at"]})
+                    next_order += 1
+
+            # Dangling/orphaned legacy chains remain represented rather than disappearing.
+            for item in project_rows:
+                if item["session_id"] in visited:
+                    continue
+                identity, source_uri = self._legacy_video_identity(
+                    item["source_type"], item["source_uri"], item["config_json"])
+                video_id = "VID_" + uuid.uuid4().hex[:20].upper()
+                title = str(item["config_json"].get("video_title") or Path(source_uri).stem or source_uri)
+                connection.execute(text(
+                    "INSERT INTO project_videos (project_video_id,project_id,sequence_number,title,source_type,"
+                    "source_uri,source_key,duration_seconds,block_duration_seconds,first_session_id,status,"
+                    "metadata_json,created_at,updated_at) VALUES (:id,:project,:sequence,:title,:source_type,"
+                    ":source_uri,:source_key,:duration,:block_duration,:first_session,'ready',:metadata,:created,:updated)"
+                ), {"id": video_id, "project": project_id, "sequence": next_order, "title": title[:240],
+                    "source_type": item["source_type"], "source_uri": source_uri, "source_key": identity,
+                    "duration": float(item["config_json"].get("video_duration") or 0) or None,
+                    "block_duration": float(item["config_json"].get("block_duration_requested") or 1200),
+                    "first_session": item["session_id"], "metadata": json.dumps({"legacy_backfill": True}),
+                    "created": item["created_at"], "updated": item["created_at"]})
+                connection.execute(text(
+                    "UPDATE capture_sessions SET project_video_id=:video_id WHERE session_id=:session_id"
+                ), {"video_id": video_id, "session_id": item["session_id"]})
+                next_order += 1
 
     def create_fine_sweep(self, session_id: str) -> dict:
         with self.Session.begin() as db:
@@ -287,6 +480,110 @@ class DubSyncStore:
             rows = db.scalars(statement.order_by(RoiCharacterRecord.created_at, RoiCharacterRecord.name)).all()
             return [{key: getattr(row, key) for key in ("character_id", "project_id", "roi_id", "name", "alias", "color")}
                     for row in rows]
+
+    @staticmethod
+    def _roi_character_linked_events(db, profile: RoiCharacterRecord,
+                                     sessions: list[SessionRecord] | None = None) -> list[EventRecord]:
+        linked_names = {normalize_text(value) for value in (profile.name, profile.alias or "") if value}
+        sessions = sessions if sessions is not None else db.scalars(select(SessionRecord).where(
+            SessionRecord.project_id == profile.project_id,
+        )).all()
+        sessions_by_id = {session.session_id: session for session in sessions}
+        sessions_with_roi = {
+            session.session_id for session in sessions
+            if any(isinstance(region, dict) and str(region.get("roi_id") or "").strip() == profile.roi_id
+                   for region in (session.config_json or {}).get("regions", []))
+        }
+        events = db.scalars(select(EventRecord).join(
+            SessionRecord, SessionRecord.session_id == EventRecord.session_id,
+        ).where(SessionRecord.project_id == profile.project_id)).all()
+        return [event for event in events if event.session_id in sessions_by_id and (
+            event.character_profile_id == profile.character_id
+            or (
+                normalize_text(event.character or "") in linked_names
+                and (event.region_id == profile.roi_id
+                     or (not event.region_id and event.session_id in sessions_with_roi))
+            )
+        )]
+
+    @classmethod
+    def _roi_character_linked_caption_count(cls, db, profile: RoiCharacterRecord) -> int:
+        return len(cls._roi_character_linked_events(db, profile))
+
+    def roi_character_usage(self, character_id: str) -> dict | None:
+        with self.Session() as db:
+            statement = select(RoiCharacterRecord).where(RoiCharacterRecord.character_id == character_id)
+            project_id = scoped_project_id()
+            if project_id:
+                statement = statement.where(RoiCharacterRecord.project_id == project_id)
+            profile = db.scalar(statement)
+            if profile is None:
+                return None
+            sessions = db.scalars(select(SessionRecord).where(
+                SessionRecord.project_id == profile.project_id,
+            ).order_by(SessionRecord.created_at, SessionRecord.session_id)).all()
+            sessions_by_id = {session.session_id: session for session in sessions}
+            videos = db.scalars(select(ProjectVideoRecord).where(
+                ProjectVideoRecord.project_id == profile.project_id,
+            ).order_by(ProjectVideoRecord.sequence_number, ProjectVideoRecord.created_at)).all()
+            videos_by_id = {video.project_video_id: video for video in videos}
+            sessions_by_video: dict[str, list[SessionRecord]] = {}
+            for session in sessions:
+                video_id = session.project_video_id
+                if not video_id:
+                    video_id = f"legacy:{session.session_id}"
+                sessions_by_video.setdefault(video_id, []).append(session)
+            block_by_session: dict[str, int] = {}
+            for video_id, video_sessions in sessions_by_video.items():
+                for fallback_index, session in enumerate(video_sessions, start=1):
+                    try:
+                        block_index = int((session.config_json or {}).get("block_index") or fallback_index)
+                    except (TypeError, ValueError):
+                        block_index = fallback_index
+                    block_by_session[session.session_id] = max(1, block_index)
+
+            grouped: dict[tuple[str, int], int] = {}
+            for event in self._roi_character_linked_events(db, profile, sessions):
+                session = sessions_by_id[event.session_id]
+                video_key = session.project_video_id or f"legacy:{session.session_id}"
+                block_index = block_by_session.get(session.session_id, 1)
+                key = (video_key, block_index)
+                grouped[key] = grouped.get(key, 0) + 1
+
+            captions_by_video = []
+            for video_id, block_index in sorted(
+                grouped, key=lambda item: (
+                    videos_by_id[item[0]].sequence_number if item[0] in videos_by_id else 10**9,
+                    item[0], item[1],
+                )
+            ):
+                video = videos_by_id.get(video_id)
+                video_sessions = sessions_by_video.get(video_id, [])
+                if video:
+                    title = video.title or f"Vídeo {video.sequence_number}"
+                elif video_sessions:
+                    session = video_sessions[0]
+                    title = str((session.config_json or {}).get("video_title") or "").strip()
+                    if not title and session.source_type == "game":
+                        created = session.created_at
+                        title = f"Captura Real · {created:%d/%m/%Y %H:%M}" if created else "Captura Real"
+                    elif not title:
+                        title = Path(session.source_uri).stem or "Vídeo sem identificação"
+                else:
+                    title = "Vídeo sem identificação"
+                existing = next((item for item in captions_by_video if item["video_id"] == video_id), None)
+                if existing is None:
+                    existing = {"video_id": video_id, "title": title, "blocks": []}
+                    captions_by_video.append(existing)
+                existing["blocks"].append({
+                    "block_index": block_index,
+                    "linked_captions": grouped[(video_id, block_index)],
+                })
+            return {
+                "character_id": profile.character_id,
+                "linked_captions": sum(grouped.values()),
+                "videos": captions_by_video,
+            }
 
     def ensure_roi_character(self, roi_id: str, name: str, notes: str) -> dict:
         """Return an existing normalized name or create a speaker OCR profile once."""
@@ -476,6 +773,12 @@ class DubSyncStore:
             )).all()
             for row in prior:
                 if row.character_id not in ids and row.active:
+                    linked_captions = self._roi_character_linked_caption_count(db, row)
+                    if linked_captions:
+                        raise ValueError(
+                            f"Não é possível excluir {row.name}: há {linked_captions} legenda(s) vinculada(s) a este personagem. "
+                            "Remova ou reatribua essas legendas antes de excluir o personagem."
+                        )
                     row.active = False
                     row.updated_at = now
                     dubbing_character = db.scalar(select(DubbingCharacter).where(
@@ -531,13 +834,311 @@ class DubSyncStore:
                     if row else None)
 
     def create_session(self, session_id: str, source_type: str, source_uri: str, source_start: float,
-                       duration: float, language: str, config: dict, state: str = "preparing") -> None:
+                       duration: float, language: str, config: dict, state: str = "preparing",
+                       project_video_id: str | None = None,
+                       new_real_analysis: bool = False) -> str | None:
         project_id = scoped_project_id() or "replaced"
         with self.Session.begin() as db:
+            if new_real_analysis:
+                if source_type != "game":
+                    raise ValueError("Uma análise de Captura Real exige uma sessão de jogo.")
+                if db.get(DubbingProject, project_id) is None:
+                    raise KeyError(project_id)
+                next_number = int(db.scalar(select(func.max(ProjectVideoRecord.sequence_number)).where(
+                    ProjectVideoRecord.project_id == project_id
+                )) or 0) + 1
+                capture_number = int(db.scalar(select(func.count(ProjectVideoRecord.project_video_id)).where(
+                    ProjectVideoRecord.project_id == project_id,
+                    ProjectVideoRecord.source_type == "game",
+                )) or 0) + 1
+                started_at = datetime.now().astimezone()
+                project_video_id = "VID_" + uuid.uuid4().hex[:20].upper()
+                db.add(ProjectVideoRecord(
+                    project_video_id=project_video_id, project_id=project_id,
+                    sequence_number=next_number,
+                    title=f"Captura real {capture_number} - {started_at:%d/%m/%Y %H:%M}",
+                    source_type="game", source_uri=source_uri,
+                    source_key=f"game-capture:{session_id}", duration_seconds=None,
+                    block_duration_seconds=1200, first_session_id=session_id,
+                    status="preparing", metadata_json={"started_at": started_at.isoformat()},
+                    created_at=utc_now(), updated_at=utc_now(),
+                ))
+            if not project_video_id and source_type in {"file", "youtube"}:
+                source_key, canonical_uri = self._legacy_video_identity(source_type, source_uri, config or {})
+                existing = db.scalar(select(ProjectVideoRecord).where(
+                    ProjectVideoRecord.project_id == project_id,
+                    ProjectVideoRecord.source_key == source_key,
+                ).order_by(ProjectVideoRecord.sequence_number).limit(1))
+                if existing:
+                    project_video_id = existing.project_video_id
+                else:
+                    next_number = int(db.scalar(select(func.max(ProjectVideoRecord.sequence_number)).where(
+                        ProjectVideoRecord.project_id == project_id
+                    )) or 0) + 1
+                    project_video_id = "VID_" + uuid.uuid4().hex[:20].upper()
+                    title = str((config or {}).get("video_title") or "").strip()
+                    if not title:
+                        title = Path(canonical_uri).stem if source_type == "file" else canonical_uri
+                    db.add(ProjectVideoRecord(
+                        project_video_id=project_video_id, project_id=project_id,
+                        sequence_number=next_number, title=title[:240], source_type=source_type,
+                        source_uri=canonical_uri, source_key=source_key[:512],
+                        duration_seconds=float((config or {}).get("video_duration") or 0) or None,
+                        block_duration_seconds=float((config or {}).get("block_duration_requested") or duration or 1200),
+                        first_session_id=session_id, status="preparing" if state in {"queued", "downloading", "preparing"} else "ready",
+                        metadata_json={}, created_at=utc_now(), updated_at=utc_now(),
+                    ))
             db.add(SessionRecord(session_id=session_id, source_type=source_type, source_uri=source_uri,
                                  project_id=project_id,
+                                 project_video_id=project_video_id,
                                  source_start=source_start, requested_duration=duration, language=language,
                                  state=state, config_json=config, created_at=utc_now()))
+            if project_video_id:
+                video = db.get(ProjectVideoRecord, project_video_id)
+                if video and video.project_id == project_id:
+                    if not video.first_session_id:
+                        video.first_session_id = session_id
+                    video.status = "preparing" if state in {"queued", "downloading", "preparing"} else "ready"
+                    video.updated_at = utc_now()
+        return project_video_id
+
+    def project_videos(self, project_id: str | None = None) -> list[dict]:
+        selected_project = project_id or scoped_project_id() or "replaced"
+        with self.Session() as db:
+            rows = db.scalars(select(ProjectVideoRecord).where(
+                ProjectVideoRecord.project_id == selected_project
+            ).order_by(ProjectVideoRecord.sequence_number, ProjectVideoRecord.created_at)).all()
+            return [{column.name: getattr(row, column.name) for column in ProjectVideoRecord.__table__.columns}
+                    for row in rows]
+
+    def backfill_real_capture_analyses(self) -> int:
+        """Attach older game sessions with captions to selectable project entries."""
+        created = 0
+        with self.Session.begin() as db:
+            sessions = db.scalars(
+                select(SessionRecord).where(
+                    SessionRecord.source_type == "game",
+                    SessionRecord.project_video_id.is_(None),
+                    select(EventRecord.event_id).where(
+                        EventRecord.session_id == SessionRecord.session_id).exists(),
+                ).order_by(SessionRecord.project_id, SessionRecord.created_at,
+                           SessionRecord.session_id)
+            ).all()
+            next_sequence: dict[str, int] = {}
+            next_capture_number: dict[str, int] = {}
+            for session in sessions:
+                project_id = session.project_id
+                if db.get(DubbingProject, project_id) is None:
+                    continue
+                if project_id not in next_sequence:
+                    next_sequence[project_id] = int(db.scalar(
+                        select(func.max(ProjectVideoRecord.sequence_number)).where(
+                            ProjectVideoRecord.project_id == project_id)) or 0)
+                    next_capture_number[project_id] = int(db.scalar(
+                        select(func.count(ProjectVideoRecord.project_video_id)).where(
+                            ProjectVideoRecord.project_id == project_id,
+                            ProjectVideoRecord.source_type == "game")) or 0)
+                next_sequence[project_id] += 1
+                next_capture_number[project_id] += 1
+                started_at = session.created_at.replace(tzinfo=timezone.utc).astimezone() \
+                    if session.created_at.tzinfo is None else session.created_at.astimezone()
+                video_id = "VID_" + uuid.uuid4().hex[:20].upper()
+                db.add(ProjectVideoRecord(
+                    project_video_id=video_id, project_id=project_id,
+                    sequence_number=next_sequence[project_id],
+                    title=f"Captura real {next_capture_number[project_id]} - {started_at:%d/%m/%Y %H:%M}",
+                    source_type="game", source_uri=session.source_uri,
+                    source_key=f"game-capture:{session.session_id}",
+                    duration_seconds=None, block_duration_seconds=1200,
+                    first_session_id=session.session_id, status="ready",
+                    metadata_json={"started_at": started_at.isoformat(), "legacy_session": True},
+                    created_at=utc_now(), updated_at=utc_now(),
+                ))
+                session.project_video_id = video_id
+                created += 1
+        return created
+
+    def project_video(self, project_video_id: str, project_id: str | None = None) -> dict | None:
+        selected_project = project_id or scoped_project_id()
+        with self.Session() as db:
+            row = db.get(ProjectVideoRecord, project_video_id)
+            if row and selected_project and row.project_id != selected_project:
+                row = None
+            return ({column.name: getattr(row, column.name) for column in ProjectVideoRecord.__table__.columns}
+                    if row else None)
+
+    def create_project_video(self, project_id: str, source_type: str, source_uri: str,
+                             source_key: str, title: str = "", duration_seconds: float | None = None,
+                             block_duration_seconds: float = 1200, status: str = "planned",
+                             metadata: dict | None = None) -> dict:
+        now = utc_now()
+        video_id = "VID_" + uuid.uuid4().hex[:20].upper()
+        with self.Session.begin() as db:
+            if db.get(DubbingProject, project_id) is None:
+                raise KeyError(project_id)
+            next_number = int(db.scalar(select(func.max(ProjectVideoRecord.sequence_number)).where(
+                ProjectVideoRecord.project_id == project_id
+            )) or 0) + 1
+            row = ProjectVideoRecord(
+                project_video_id=video_id, project_id=project_id, sequence_number=next_number,
+                title=str(title or "").strip()[:240], source_type=source_type,
+                source_uri=str(source_uri or "").strip(), source_key=str(source_key or "")[:512],
+                duration_seconds=duration_seconds, block_duration_seconds=float(block_duration_seconds),
+                first_session_id=None, status=status, metadata_json=metadata or {},
+                created_at=now, updated_at=now,
+            )
+            db.add(row)
+        return self.project_video(video_id, project_id) or {}
+
+    def update_project_video(self, project_video_id: str, changes: dict,
+                             project_id: str | None = None) -> dict | None:
+        allowed = {"title", "source_uri", "source_key", "duration_seconds", "block_duration_seconds",
+                   "first_session_id", "status", "metadata_json"}
+        with self.Session.begin() as db:
+            row = db.get(ProjectVideoRecord, project_video_id)
+            selected_project = project_id or scoped_project_id()
+            if not row or (selected_project and row.project_id != selected_project):
+                return None
+            for key, value in changes.items():
+                if key in allowed:
+                    setattr(row, key, value)
+            row.updated_at = utc_now()
+        return self.project_video(project_video_id, project_id)
+
+    def delete_project_video(self, project_video_id: str, project_id: str | None = None) -> bool:
+        with self.Session.begin() as db:
+            row = db.get(ProjectVideoRecord, project_video_id)
+            selected_project = project_id or scoped_project_id()
+            if not row or (selected_project and row.project_id != selected_project):
+                return False
+            if db.scalar(select(SessionRecord.session_id).where(
+                SessionRecord.project_video_id == project_video_id
+            ).limit(1)):
+                return False
+            db.delete(row)
+            return True
+
+    def delete_project_video_with_data(self, project_video_id: str, project_id: str) -> dict:
+        """Remove a project part and its capture data, but never the user's source video."""
+        active_states = {"queued", "downloading", "preparing", "running", "processing",
+                         "pausing", "paused", "stopping"}
+        with self.Session() as db:
+            video = db.get(ProjectVideoRecord, project_video_id)
+            if video is None or video.project_id != project_id:
+                raise KeyError(project_video_id)
+            sessions = db.scalars(select(SessionRecord).where(
+                SessionRecord.project_id == project_id,
+                SessionRecord.project_video_id == project_video_id,
+            ).order_by(SessionRecord.created_at.desc(), SessionRecord.session_id.desc())).all()
+            if any(session.state in active_states for session in sessions):
+                raise ValueError("Encerre a captura ou o download desta parte antes de excluí-la.")
+            session_ids = [session.session_id for session in sessions]
+            video_library = (Path(__file__).resolve().parents[1] / "videos").resolve()
+            downloaded_files = set()
+            for session in sessions:
+                if session.source_type != "youtube":
+                    continue
+                downloaded_path = (session.config_json or {}).get("downloaded_path")
+                if downloaded_path:
+                    candidate = Path(downloaded_path).resolve()
+                    if candidate.parent == video_library:
+                        downloaded_files.add(candidate)
+            if session_ids and db.scalar(select(FineSweepRun.run_id).where(
+                FineSweepRun.session_id.in_(session_ids), FineSweepRun.state == "running",
+            ).limit(1)):
+                raise ValueError("Aguarde o pente fino desta parte terminar antes de excluí-la.")
+            if session_ids and db.scalar(select(TtsJob.job_id).join(
+                AudioTake, AudioTake.take_id == TtsJob.take_id,
+            ).join(CaptureLink, CaptureLink.occurrence_id == AudioTake.occurrence_id).where(
+                CaptureLink.session_id.in_(session_ids), TtsJob.status == "generating",
+            ).limit(1)):
+                raise ValueError("Há uma dublagem em geração nesta parte. Aguarde a fila antes de excluí-la.")
+            session_dirs = [self._session_asset_dir_for_row(session) for session in sessions]
+
+        removed = []
+        for session_id in session_ids:
+            removed.append(self.delete_capture_session(session_id))
+        if not self.delete_project_video(project_video_id, project_id):
+            raise RuntimeError("A parte ainda possui sessões vinculadas; atualize e tente novamente.")
+
+        data_root = self.sessions_root.parent.resolve()
+        projects_root = (data_root / "projects").resolve()
+        sessions_root = self.sessions_root.resolve()
+        cleanup_errors = []
+        for directory in session_dirs:
+            if not (directory.is_relative_to(projects_root) or directory.is_relative_to(sessions_root)):
+                continue
+            try:
+                if directory.is_dir():
+                    shutil.rmtree(directory)
+            except OSError as exc:
+                cleanup_errors.append(f"{directory.name}: {exc}")
+        deleted_video_files = 0
+        with self.Session() as db:
+            remaining_paths = {
+                str(Path(path).resolve())
+                for session in db.scalars(select(SessionRecord)).all()
+                for path in ((session.config_json or {}).get("downloaded_path"),)
+                if path
+            }
+            remaining_paths.update(
+                str(Path(video.source_uri).resolve())
+                for video in db.scalars(select(ProjectVideoRecord).where(
+                    ProjectVideoRecord.source_type == "file")).all()
+                if video.source_uri
+            )
+        for path in downloaded_files:
+            if str(path) in remaining_paths:
+                continue
+            try:
+                path.unlink(missing_ok=True)
+                Path(str(path) + ".json").unlink(missing_ok=True)
+                deleted_video_files += 1
+            except OSError as exc:
+                cleanup_errors.append(f"{path.name}: {exc}")
+        return {
+            "deleted": True,
+            "project_video_id": project_video_id,
+            "deleted_sessions": len(removed),
+            "deleted_events": sum(item["deleted_events"] for item in removed),
+            "deleted_occurrences": sum(item["deleted_occurrences"] for item in removed),
+            "deleted_takes": sum(item["deleted_takes"] for item in removed),
+            "deleted_video_files": deleted_video_files,
+            "cleanup_errors": cleanup_errors,
+        }
+
+    def ensure_project_video(self, source_type: str, source_uri: str, config: dict,
+                             block_duration_seconds: float = 1200) -> str:
+        project_id = scoped_project_id() or "replaced"
+        source_key, canonical_uri = self._legacy_video_identity(source_type, source_uri, config)
+        with self.Session.begin() as db:
+            existing = db.scalar(select(ProjectVideoRecord).where(
+                ProjectVideoRecord.project_id == project_id,
+                ProjectVideoRecord.source_key == source_key,
+            ).order_by(ProjectVideoRecord.sequence_number).limit(1))
+            if existing:
+                if not existing.first_session_id:
+                    existing.status = "ready"
+                    existing.first_session_id = None
+                return existing.project_video_id
+            next_number = int(db.scalar(select(func.max(ProjectVideoRecord.sequence_number)).where(
+                ProjectVideoRecord.project_id == project_id
+            )) or 0) + 1
+            video_id = "VID_" + uuid.uuid4().hex[:20].upper()
+            title = str(config.get("video_title") or "").strip()
+            if not title:
+                title = Path(canonical_uri).stem if source_type == "file" else canonical_uri
+            duration = float(config.get("video_duration") or 0) or None
+            block_duration = float(config.get("block_duration_requested") or block_duration_seconds)
+            db.add(ProjectVideoRecord(
+                project_video_id=video_id, project_id=project_id, sequence_number=next_number,
+                title=title[:240], source_type=source_type, source_uri=canonical_uri,
+                source_key=source_key[:512], duration_seconds=duration,
+                block_duration_seconds=block_duration, first_session_id=None,
+                status="preparing" if source_type == "youtube" else "ready",
+                metadata_json={}, created_at=utc_now(), updated_at=utc_now(),
+            ))
+            return video_id
 
     def set_session_state(self, session_id: str, state: str, error: str | None = None) -> None:
         with self.Session.begin() as db:
@@ -555,6 +1156,219 @@ class DubSyncStore:
             row = db.get(SessionRecord, session_id)
             if row:
                 row.config_json = config
+
+    @staticmethod
+    def _runtime_resume_candidate_rows(db, session_id: str, candidate_ids: set[str]) -> list[EventRecord]:
+        if not candidate_ids:
+            return []
+        rows = db.scalars(select(EventRecord).where(
+            EventRecord.session_id == session_id,
+            EventRecord.event_id.in_(candidate_ids),
+            EventRecord.region_id.is_not(None),
+            EventRecord.review_status.not_in(["discarded", "merged"]),
+            EventRecord.merged_into.is_(None),
+        )).all()
+        return [row for row in rows if row.end_time is None or row.truncated]
+
+    def persist_runtime_checkpoint(self, session_id: str, checkpoint: dict,
+                                   candidate_event_ids: list[str] | None = None) -> dict:
+        """Save a live-capture checkpoint and its still-reconcilable open events."""
+        result = dict(checkpoint)
+        with self.Session.begin() as db:
+            session = db.get(SessionRecord, session_id)
+            if session is None:
+                raise KeyError(session_id)
+            previous = dict((session.config_json or {}).get("runtime_checkpoint") or {})
+            requested_ids = (set(map(str, candidate_event_ids)) if candidate_event_ids is not None else
+                             set(map(str, previous.get("interrupted_event_ids") or [])))
+            open_rows = db.scalars(select(EventRecord).where(
+                EventRecord.session_id == session_id, EventRecord.end_time.is_(None),
+                EventRecord.region_id.is_not(None), EventRecord.review_status.not_in(["discarded", "merged"]),
+                EventRecord.merged_into.is_(None),
+            )).all()
+            requested_ids.update(row.event_id for row in open_rows)
+            candidates = self._runtime_resume_candidate_rows(db, session_id, requested_ids)
+            result["interrupted_event_ids"] = sorted(row.event_id for row in candidates)
+            config = dict(session.config_json or {})
+            config["runtime_checkpoint"] = result
+            session.config_json = config
+            duration = max(1.0, float(result.get("source_time") or 0.0) + 1.0)
+            if duration > float(session.requested_duration or 0):
+                session.requested_duration = duration
+                config["duration"] = duration
+                session.config_json = config
+        return result
+
+    def prepare_runtime_resume(self, session_id: str, config: dict, checkpoint: dict) -> dict:
+        """Atomically preserve interrupted dialogue IDs and close their open rows at the cursor."""
+        result = dict(checkpoint)
+        cursor = max(0.0, float(result.get("source_time") or 0.0))
+        with self.Session.begin() as db:
+            session = db.get(SessionRecord, session_id)
+            if session is None:
+                raise KeyError(session_id)
+            previous = dict((session.config_json or {}).get("runtime_checkpoint") or {})
+            requested_ids = set(map(str, result.get("interrupted_event_ids") if
+                                    "interrupted_event_ids" in result else
+                                    previous.get("interrupted_event_ids") or []))
+            open_rows = db.scalars(select(EventRecord).where(
+                EventRecord.session_id == session_id, EventRecord.end_time.is_(None),
+                EventRecord.review_status != "merged", EventRecord.merged_into.is_(None),
+            )).all()
+            candidate_open_rows = [row for row in open_rows if row.region_id and
+                                   row.review_status not in {"discarded", "merged"}]
+            requested_ids.update(row.event_id for row in candidate_open_rows)
+            candidates = self._runtime_resume_candidate_rows(db, session_id, requested_ids)
+            result["interrupted_event_ids"] = sorted(row.event_id for row in candidates)
+            for row in open_rows:
+                row.end_time = max(float(row.start_time), cursor)
+                row.truncated = True
+                row.updated_at = utc_now()
+            updated_config = dict(config)
+            updated_config["runtime_checkpoint"] = result
+            session.config_json = updated_config
+            duration = max(1.0, cursor + 1.0)
+            if duration > float(session.requested_duration or 0):
+                session.requested_duration = duration
+                updated_config["duration"] = duration
+                session.config_json = updated_config
+        return result
+
+    def save_runtime_resume_candidates(self, session_id: str, candidate_event_ids: list[str]) -> list[str]:
+        """Persist candidate consumption immediately, before the next periodic checkpoint."""
+        with self.Session.begin() as db:
+            session = db.get(SessionRecord, session_id)
+            if session is None:
+                raise KeyError(session_id)
+            config = dict(session.config_json or {})
+            checkpoint = dict(config.get("runtime_checkpoint") or {})
+            if checkpoint.get("version") != 1:
+                return []
+            requested_ids = set(map(str, candidate_event_ids or []))
+            open_rows = db.scalars(select(EventRecord).where(
+                EventRecord.session_id == session_id, EventRecord.end_time.is_(None),
+                EventRecord.region_id.is_not(None), EventRecord.review_status.not_in(["discarded", "merged"]),
+                EventRecord.merged_into.is_(None),
+            )).all()
+            requested_ids.update(row.event_id for row in open_rows)
+            candidates = self._runtime_resume_candidate_rows(db, session_id, requested_ids)
+            ids = sorted(row.event_id for row in candidates)
+            checkpoint["interrupted_event_ids"] = ids
+            config["runtime_checkpoint"] = checkpoint
+            session.config_json = config
+            return ids
+
+    @staticmethod
+    def _same_interrupted_event(row: EventRecord, draft: dict) -> bool:
+        if not row.region_id or str(row.region_id) != str(draft.get("region_id") or ""):
+            return False
+        if row.end_time is not None:
+            resume_gap = float(draft.get("start_time") or 0.0) - float(row.end_time)
+            if not -0.35 <= resume_gap <= DubSyncStore._MAX_RUNTIME_RESUME_GAP_SECONDS:
+                return False
+        old_text = normalize_text(row.original_text or row.processed_text or "")
+        new_text = normalize_text(draft.get("original_text") or draft.get("processed_text") or "")
+        if not old_text or not new_text:
+            return False
+        similarity = ratio(old_text, new_text)
+        if similarity < 94:
+            return False
+        old_box = tuple(row.bbox_json or ())
+        new_box = tuple(draft.get("bbox_json", draft.get("bbox", ())) or ())
+        if len(old_box) < 4 or len(new_box) < 4:
+            return False
+        ax, ay, aw, ah = map(float, old_box[:4])
+        bx, by, bw, bh = map(float, new_box[:4])
+        if (abs(ax - bx) > max(20.0, min(aw, bw) * 0.15) or
+                abs(ay - by) > max(14.0, min(ah, bh) * 0.25) or
+                not 0.55 <= aw / max(1.0, bw) <= 1.8 or
+                not 0.55 <= ah / max(1.0, bh) <= 1.8):
+            return False
+        old_hash = str(row.text_phash or "")
+        new_hash = str(draft.get("text_phash") or "")
+        if old_hash and new_hash and len(old_hash) == len(new_hash):
+            try:
+                distance = (int(old_hash, 16) ^ int(new_hash, 16)).bit_count()
+            except ValueError:
+                distance = 64
+            if distance <= 12:
+                return True
+        return similarity >= 99
+
+    def reconnect_interrupted_event(self, session_id: str, candidate_event_ids: list[str],
+                                    draft: dict) -> str | None:
+        """Reopen only an explicitly checkpointed event with matching ROI and OCR evidence."""
+        candidate_ids = list(dict.fromkeys(map(str, candidate_event_ids or [])))
+        if not candidate_ids:
+            return None
+        now = utc_now()
+        with self.Session.begin() as db:
+            rows = db.scalars(select(EventRecord).where(
+                EventRecord.session_id == session_id,
+                EventRecord.event_id.in_(candidate_ids),
+                EventRecord.review_status.not_in(["discarded", "merged"]),
+                EventRecord.merged_into.is_(None),
+            )).all()
+            by_id = {row.event_id: row for row in rows}
+            row = next((by_id[event_id] for event_id in candidate_ids if event_id in by_id and
+                        (by_id[event_id].end_time is None or by_id[event_id].truncated) and
+                        self._same_interrupted_event(by_id[event_id], draft)), None)
+            if row is None:
+                return None
+
+            old_observations = list(row.ocr_observations_json or [])
+            observed_keys = {(item.get("source_time"), item.get("frame_id"), item.get("kind"), item.get("text"))
+                             for item in old_observations if isinstance(item, dict)}
+            for item in draft.get("ocr_observations_json", draft.get("ocr_observations", [])) or []:
+                if not isinstance(item, dict):
+                    continue
+                key = (item.get("source_time"), item.get("frame_id"), item.get("kind"), item.get("text"))
+                if key not in observed_keys:
+                    old_observations.append(dict(item))
+                    observed_keys.add(key)
+
+            old_assets = list(row.assets_json or [])
+            for asset in old_assets:
+                if isinstance(asset, dict) and asset.get("kind") in {"end", "post_250"}:
+                    asset["kind"] = f"interruption_{asset['kind']}"
+            old_paths = {str(item.get("path")) for item in old_assets if isinstance(item, dict) and item.get("path")}
+            old_kinds = {str(item.get("kind")) for item in old_assets if isinstance(item, dict)}
+            resumed_assets = list(draft.get("assets") or [])
+            if draft.get("crop_path"):
+                resumed_assets.append({"kind": "resume_crop_original", "path": draft["crop_path"],
+                                       "image_role": "original_crop",
+                                       "source_time": float(draft.get("start_time") or 0.0)})
+            for asset in resumed_assets:
+                if not isinstance(asset, dict) or not asset.get("path") or str(asset["path"]) in old_paths:
+                    continue
+                item = dict(asset)
+                if str(item.get("kind") or "") in old_kinds:
+                    item["kind"] = f"resume_{item['kind']}"
+                old_assets.append(item)
+                old_paths.add(str(item["path"]))
+                old_kinds.add(str(item.get("kind") or ""))
+
+            is_better = float(draft.get("confidence") or 0.0) >= float(row.confidence or 0.0)
+            row.end_time = None
+            row.truncated = False
+            row.end_frame_path = None
+            row.ocr_observations_json = old_observations
+            row.assets_json = old_assets
+            if is_better:
+                row.original_text = str(draft.get("original_text") or row.original_text)
+                row.processed_text = str(draft.get("processed_text") or row.processed_text or row.original_text)
+                row.normalized_text = str(draft.get("normalized_text") or normalize_text(row.processed_text))
+                row.confidence = float(draft.get("confidence") or row.confidence)
+                row.bbox_json = list(draft.get("bbox_json", draft.get("bbox", row.bbox_json)) or row.bbox_json)
+                row.text_phash = draft.get("text_phash") or row.text_phash
+                row.best_frame_path = row.best_frame_path or draft.get("best_frame_path")
+                row.character = row.character or draft.get("character")
+                row.character_profile_id = row.character_profile_id or draft.get("character_profile_id")
+            row.start_frame_path = row.start_frame_path or draft.get("start_frame_path")
+            row.before_frame_path = row.before_frame_path or draft.get("before_frame_path")
+            row.crop_path = row.crop_path or draft.get("crop_path")
+            row.updated_at = now
+            return row.event_id
 
     def extend_session_duration(self, session_id: str, duration: float) -> None:
         """Grow an open-ended live session timeline without changing earlier capture times."""
@@ -663,7 +1477,8 @@ class DubSyncStore:
             db.delete(marker)
             return True
 
-    def add_event(self, session_id: str, draft: dict, replace_scope: dict | None = None) -> tuple[str, bool]:
+    def add_event(self, session_id: str, draft: dict, replace_scope: dict | None = None,
+                  exclude_event_ids: list[str] | None = None) -> tuple[str, bool]:
         now = utc_now()
         bbox = draft.get("bbox_json", draft.get("bbox", []))
         if replace_scope:
@@ -690,11 +1505,16 @@ class DubSyncStore:
             elif not self._is_character_name(character_name):
                 profile_id = None
                 draft["character_profile_id"] = None
-            existing = db.scalars(select(EventRecord).where(
+            existing_statement = select(EventRecord).where(
                 EventRecord.session_id == session_id,
                 EventRecord.review_status.not_in(["discarded", "merged"]),
                 EventRecord.merged_into.is_(None),
-            ).order_by(EventRecord.start_time.desc()).limit(16)).all()
+            )
+            if exclude_event_ids:
+                existing_statement = existing_statement.where(
+                    EventRecord.event_id.not_in(set(map(str, exclude_event_ids))))
+            existing = (db.scalars(existing_statement.order_by(EventRecord.start_time.desc()).limit(16)).all()
+                        if session.source_type != "game" else [])
             for row in existing:
                 gap = float(draft["start_time"]) - float(row.end_time or row.start_time)
                 if equivalent_observation(draft.get("processed_text", draft["original_text"]),
@@ -708,6 +1528,22 @@ class DubSyncStore:
                         row.character = effective_character_name
                         row.updated_at = now
                     return row.event_id, True
+            if session.source_type == "game":
+                # Live OCR can briefly lose a still-visible subtitle (or stall while
+                # processing a frame). The next reading of that same ROI must not
+                # create another event until a different subtitle has appeared.
+                previous = db.scalar(select(EventRecord).where(
+                    EventRecord.session_id == session_id,
+                    EventRecord.region_id == region_id,
+                    EventRecord.merged_into.is_(None),
+                ).order_by(EventRecord.sequence.desc()).limit(1))
+                if previous is not None:
+                    if same_live_subtitle(
+                        draft.get("processed_text") or draft["original_text"],
+                        previous.processed_text or previous.original_text,
+                        draft.get("text_phash"), previous.text_phash,
+                    ):
+                        return previous.event_id, True
             last = db.scalar(select(EventRecord.sequence).where(EventRecord.session_id == session_id)
                              .order_by(EventRecord.sequence.desc()).limit(1)) or 0
             event_id = str(uuid.uuid4())
@@ -897,7 +1733,7 @@ class DubSyncStore:
         with self.Session.begin() as db:
             row = db.get(EventRecord, event_id)
             if row and row.merged_into is None:
-                row.end_time = max(row.start_time, float(end_time))
+                row.end_time = max(row.start_time, float(row.end_time or row.start_time), float(end_time))
                 row.truncated = bool(truncated)
                 if ocr_update:
                     for key in ("original_text", "processed_text", "normalized_text", "confidence", "bbox_json",
@@ -963,6 +1799,40 @@ class DubSyncStore:
             return [{column.name: getattr(row, column.name) for column in EventRecord.__table__.columns}
                     for row in rows]
 
+    def match_dialogue_catalog(self, ocr_text: str, project_id: str,
+                               character_hint: str | None = None) -> dict | None:
+        """Suggest the closest routed dialogue in one project; never writes data."""
+        if not str(ocr_text or "").strip() or not str(project_id or "").strip():
+            return None
+        grouped: dict[str, dict] = {}
+        with self.Session() as db:
+            rows = db.execute(
+                select(DialogueLine, DubbingCharacter, DialogueOccurrence.occurrence_id)
+                .join(DialogueOccurrence, DialogueOccurrence.line_id == DialogueLine.line_id)
+                .outerjoin(DubbingCharacter, DubbingCharacter.character_id == DialogueLine.character_id)
+                .where(DialogueLine.project_id == str(project_id))
+                .order_by(DialogueLine.line_id, DialogueOccurrence.created_at,
+                          DialogueOccurrence.occurrence_id)
+            ).all()
+            for line, character, occurrence_id in rows:
+                candidate = grouped.get(line.line_id)
+                if candidate is None:
+                    aliases = character.aliases_json if character and isinstance(character.aliases_json, list) else []
+                    candidate = {
+                        "line_id": line.line_id,
+                        "source_text": line.source_text,
+                        "dub_text": line.dub_text,
+                        "character": (character.display_name or character.name) if character else "",
+                        "character_aliases": [character.name, *aliases] if character else [],
+                        "occurrence_count": 0,
+                        "occurrence_ids": [],
+                    }
+                    grouped[line.line_id] = candidate
+                candidate["occurrence_count"] += 1
+                if len(candidate["occurrence_ids"]) < 5:
+                    candidate["occurrence_ids"].append(occurrence_id)
+        return best_dialogue_match(ocr_text, grouped.values(), character_hint)
+
     def event_occurrence_ids(self, event_ids: list[str]) -> dict[str, list[str]]:
         ids = list(dict.fromkeys(str(event_id) for event_id in event_ids if event_id))
         result = {event_id: [] for event_id in ids}
@@ -982,6 +1852,25 @@ class DubSyncStore:
                     values = result.setdefault(event_id, [])
                     if occurrence_id not in values:
                         values.append(occurrence_id)
+        return result
+
+    def event_game_trigger_ids(self, event_ids: list[str]) -> dict[str, list[str]]:
+        """Expose game IDs only when a captured event is linked to game dialogue data."""
+        ids = list(dict.fromkeys(str(event_id) for event_id in event_ids if event_id))
+        result: dict[str, list[str]] = {event_id: [] for event_id in ids}
+        if not ids:
+            return result
+        with self.Session() as db:
+            for start in range(0, len(ids), 400):
+                rows = db.execute(
+                    select(CaptureLink.event_id, DialogueOccurrence.runtime_trigger_id)
+                    .join(DialogueOccurrence, DialogueOccurrence.occurrence_id == CaptureLink.occurrence_id)
+                    .where(CaptureLink.event_id.in_(ids[start:start + 400]),
+                           DialogueOccurrence.runtime_trigger_id.is_not(None))
+                ).all()
+                for event_id, trigger_id in rows:
+                    if trigger_id and trigger_id not in result[event_id]:
+                        result[event_id].append(trigger_id)
         return result
 
     def event_filter_options(self, session_id: str | None = None) -> dict:
@@ -1131,28 +2020,16 @@ class DubSyncStore:
                 "dubbing_lines": len(updated_lines)}
 
     def bulk_accept(self, event_ids: list[str]) -> int:
-        unique_ids = list(dict.fromkeys(event_ids))
-        if not unique_ids:
-            raise ValueError("Selecione pelo menos um evento.")
-        now = utc_now()
-        with self.Session.begin() as db:
-            rows = [db.get(EventRecord, event_id) for event_id in unique_ids]
-            project_id = scoped_project_id()
-            if project_id and any(row is not None and
-                                  (session := db.get(SessionRecord, row.session_id)) is not None and
-                                  session.project_id != project_id for row in rows):
-                raise KeyError("dialogue event belongs to another project")
-            if any(row is None for row in rows):
-                missing = unique_ids[next(index for index, row in enumerate(rows) if row is None)]
-                raise KeyError(missing)
-            for row in rows:
-                row.review_status = "accepted"
-                row.updated_at = now
-                db.add(ReviewRecord(event_id=row.event_id, action="bulk_accept",
-                                    details_json={"source": "event_list"}, created_at=now))
-        return len(unique_ids)
+        return self._bulk_set_review_status(event_ids, "accepted", "bulk_accept")
 
     def bulk_discard(self, event_ids: list[str]) -> int:
+        return self._bulk_set_review_status(event_ids, "discarded", "bulk_discard")
+
+    def bulk_reopen(self, event_ids: list[str]) -> int:
+        """Undo a review: the dialogue goes back to pending, keeping any corrected text."""
+        return self._bulk_set_review_status(event_ids, "pending", "bulk_reopen")
+
+    def _bulk_set_review_status(self, event_ids: list[str], status: str, action: str) -> int:
         unique_ids = list(dict.fromkeys(event_ids))
         if not unique_ids:
             raise ValueError("Selecione pelo menos um evento.")
@@ -1168,10 +2045,12 @@ class DubSyncStore:
                 missing = unique_ids[next(index for index, row in enumerate(rows) if row is None)]
                 raise KeyError(missing)
             for row in rows:
-                row.review_status = "discarded"
+                previous = row.review_status
+                row.review_status = status
                 row.updated_at = now
-                db.add(ReviewRecord(event_id=row.event_id, action="bulk_discard",
-                                    details_json={"source": "event_list"}, created_at=now))
+                db.add(ReviewRecord(event_id=row.event_id, action=action,
+                                    details_json={"source": "event_list", "previous_status": previous},
+                                    created_at=now))
         return len(unique_ids)
 
     def event(self, event_id: str) -> dict | None:
@@ -1854,6 +2733,72 @@ class DubSyncStore:
                 db.add(ReviewRecord(event_id=row.event_id, action="merge", details_json={"merged_into": primary.event_id}, created_at=now))
             db.add(ReviewRecord(event_id=primary.event_id, action="merge", details_json={"merged_ids": event_ids}, created_at=now))
             return {column.name: getattr(primary, column.name) for column in EventRecord.__table__.columns}
+
+    def consolidate_real_capture_duplicates(self, project_id: str | None = None,
+                                            dry_run: bool = True) -> dict:
+        """Hide consecutive repeat OCR events without deleting evidence or review history."""
+        result = {"sessions": 0, "merged_events": 0, "skipped_conflicts": 0}
+        now = utc_now()
+        with self.Session.begin() as db:
+            statement = select(SessionRecord).where(SessionRecord.source_type == "game")
+            if project_id:
+                statement = statement.where(SessionRecord.project_id == project_id)
+            sessions = db.scalars(statement.order_by(SessionRecord.created_at)).all()
+            for session in sessions:
+                if session.state in {"queued", "preparing", "running", "processing", "pausing", "stopping"}:
+                    continue
+                rows = db.scalars(select(EventRecord).where(
+                    EventRecord.session_id == session.session_id,
+                    EventRecord.merged_into.is_(None),
+                ).order_by(EventRecord.sequence)).all()
+                if not rows:
+                    continue
+                result["sessions"] += 1
+                last_by_region: dict[str | None, EventRecord] = {}
+                for row in rows:
+                    primary = last_by_region.get(row.region_id)
+                    if primary is None or not same_live_subtitle(
+                        row.processed_text or row.original_text,
+                        primary.processed_text or primary.original_text,
+                        row.text_phash, primary.text_phash,
+                    ):
+                        last_by_region[row.region_id] = row
+                        continue
+                    if ((row.character and primary.character and
+                         normalize_text(row.character) != normalize_text(primary.character)) or
+                        (row.emotion and primary.emotion and
+                         normalize_text(row.emotion) != normalize_text(primary.emotion)) or
+                        (row.corrected_text and primary.corrected_text and
+                         normalize_text(row.corrected_text) != normalize_text(primary.corrected_text))):
+                        result["skipped_conflicts"] += 1
+                        last_by_region[row.region_id] = row
+                        continue
+                    result["merged_events"] += 1
+                    if dry_run:
+                        continue
+                    primary.end_time = max(float(primary.end_time or primary.start_time),
+                                           float(row.end_time or row.start_time))
+                    if row.corrected_text and not primary.corrected_text:
+                        primary.corrected_text = row.corrected_text
+                    if row.review_status == "corrected" or primary.corrected_text:
+                        primary.review_status = "corrected"
+                    elif row.review_status == "accepted" and primary.review_status == "pending":
+                        primary.review_status = "accepted"
+                    primary.updated_at = now
+                    old_status = row.review_status
+                    row.merged_into = primary.event_id
+                    row.review_status = "merged"
+                    row.updated_at = now
+                    db.add(ReviewRecord(
+                        event_id=row.event_id, action="auto_merge_live_duplicate",
+                        details_json={"merged_into": primary.event_id,
+                                      "previous_status": old_status,
+                                      "reason": "consecutive_live_ocr"}, created_at=now))
+                    db.add(ReviewRecord(
+                        event_id=primary.event_id, action="auto_merge_live_duplicate",
+                        details_json={"source_event_id": row.event_id,
+                                      "reason": "consecutive_live_ocr"}, created_at=now))
+        return result
 
     def split(self, event_id: str, split_time: float,
               first_assets: list[dict] | None = None,

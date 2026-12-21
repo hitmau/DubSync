@@ -15,7 +15,7 @@ import numpy as np
 from ..capture.models import FramePacket, FrameSource
 from ..database.store import DubSyncStore
 from ..detector.visual import Region, VisualChangeDetector
-from ..ocr.engine import OcrEngine
+from ..ocr.engine import OcrEngine, OcrLine
 from .normalize import normalize_text
 from .replacements import apply_text_replacements
 from .tracker import DialogueTracker
@@ -27,7 +27,8 @@ class DialogueProcessor:
     def __init__(self, store: DubSyncStore, session_id: str, session_dir: Path,
                  regions: list[Region], language: str, ocr: OcrEngine | None = None,
                  progress_callback=None, settings: dict | None = None,
-                 replace_scope: dict | None = None, regions_provider=None) -> None:
+                 replace_scope: dict | None = None, regions_provider=None,
+                 resume_event_ids: list[str] | None = None) -> None:
         self.store = store
         self.session_id = session_id
         self.session_dir = session_dir
@@ -54,6 +55,8 @@ class DialogueProcessor:
             self.changed_pixel_fraction,
         )
         self.last_ocr_at: dict[str, float] = {}
+        self._live_change_streak: dict[str, int] = {}
+        self._live_motion_ocr_attempted: set[str] = set()
         self.periodic_ocr_seconds = float(detection.get("periodic_ocr_seconds", 1.25))
         self.recent: deque[FramePacket] = deque(maxlen=16)
         self.last_sample_time: float | None = None
@@ -63,9 +66,28 @@ class DialogueProcessor:
         self.analysis_count = 0
         self.ocr_calls = 0
         self.ocr_failures = 0
+        self.detection_ms_total = 0.0
+        self.detection_ms_count = 0
+        self.detection_ms_last = 0.0
+        self.ocr_ms_total = 0.0
+        self.ocr_ms_count = 0
+        self.ocr_ms_last = 0.0
         self.events_created = 0
         self.events_deduplicated = 0
         self.active_events: dict[str, str] = {}
+        self.resume_reconciliation_active = bool(resume_event_ids)
+        self._resume_event_candidates: dict[str, list[str]] = {}
+        if self.resume_reconciliation_active and self.store is not None:
+            requested_resume_ids = set(map(str, resume_event_ids or []))
+            try:
+                for event in self.store.events(session_id=self.session_id):
+                    event_id = str(event.get("event_id") or "")
+                    region_id = str(event.get("region_id") or "")
+                    if event_id in requested_resume_ids and region_id and (
+                            event.get("end_time") is None or event.get("truncated")):
+                        self._resume_event_candidates.setdefault(region_id, []).append(event_id)
+            except (AttributeError, TypeError):
+                self._resume_event_candidates = {}
         self.errors: list[str] = []
         self.inactive_regions: set[str] = set()
         self.last_ocr_text = ""
@@ -73,6 +95,11 @@ class DialogueProcessor:
         self.last_ocr_region = ""
         self.last_ocr_source_time: float | None = None
         self.started_monotonic = 0.0
+
+    @property
+    def pending_resume_event_ids(self) -> list[str]:
+        return sorted({event_id for candidates in self._resume_event_candidates.values()
+                       for event_id in candidates})
 
     def run(self, source: FrameSource) -> dict:
         self.started_monotonic = time.monotonic()
@@ -94,13 +121,17 @@ class DialogueProcessor:
             for packet in source.iter_frames():
                 self.frame_count = getattr(source, "frames_read", self.frame_count + 1)
                 if self.last_packet_time is not None and (
-                    packet.source_time < self.last_packet_time - 0.5 or packet.source_time - self.last_packet_time > 0.75
+                    packet.source_time < self.last_packet_time - 0.5 or
+                    (not getattr(source, "is_live", False) and
+                     packet.source_time - self.last_packet_time > 0.75)
                 ):
                     self._end_all(self.last_packet_time, truncated=True)
                     self.visual = VisualChangeDetector(
                         self.change_threshold,
                         self.changed_pixel_fraction,
                     )
+                    self._live_change_streak.clear()
+                    self._live_motion_ocr_attempted.clear()
                 self.last_packet_time = packet.source_time
                 self.current_segment_id = packet.segment_id
                 self._sync_regions(packet, source)
@@ -127,6 +158,7 @@ class DialogueProcessor:
                                             "last_ocr_text": self.last_ocr_text,
                                             "last_ocr_confidence": self.last_ocr_confidence,
                                             "last_ocr_source_time": self.last_ocr_source_time,
+                                            **self._performance_metrics(source),
                                             "activity_message": (f"Frame {packet.frame_id:,} · {packet.source_time:.3f}s · "
                                                                   f"{self.analysis_count:,} quadros amostrados · "
                                                                   f"{self.ocr_calls:,} consultas OCR · "
@@ -140,6 +172,7 @@ class DialogueProcessor:
                                         "events_deduplicated": self.events_deduplicated,
                                         "current_source_time": self.last_packet_time,
                                         "current_frame_id": self.recent[-1].frame_id if self.recent else None,
+                                        **self._performance_metrics(source),
                                         "activity_message": "Varredura concluída; finalizando eventos e imagens de contexto."})
             self._end_all(self.last_packet_time or 0.0, truncated=True)
         finally:
@@ -152,6 +185,7 @@ class DialogueProcessor:
                 "ocr_failures": self.ocr_failures, "events_created": self.events_created,
                 "events_deduplicated": self.events_deduplicated, "current_source_time": self.last_packet_time,
                 "current_segment": self.current_segment_id,
+                **self._performance_metrics(source),
                 "activity_message": "Análise pausada; progresso salvo." if paused else "Análise visual concluída.",
                 "errors": self.errors[:20]}
         if self.progress_callback:
@@ -166,12 +200,42 @@ class DialogueProcessor:
                     self._actions(region.name, tracker.flush(), packet, source)
                     self.visual.reset(region.name)
                     self.last_ocr_at.pop(region.name, None)
+                    self._live_change_streak.pop(region.name, None)
+                    self._live_motion_ocr_attempted.discard(region.name)
                     self.inactive_regions.add(region.name)
                 continue
             self.inactive_regions.discard(region.name)
             x0, y0, x1, y1 = region.bounds(packet.image, packet.source_time)
             roi = packet.image[y0:y1, x0:x1]
+            detection_started = time.perf_counter()
             changed = self.visual.changed(region.name, roi)
+            self._record_detection_time(time.perf_counter() - detection_started)
+            if getattr(source, "is_live", False):
+                pending_changes = self._live_change_streak.get(region.name, 0)
+                if changed:
+                    # A sustained animation may keep producing changed frames
+                    # indefinitely. Give it one bounded unstable OCR attempt,
+                    # then wait for stability before trying again.
+                    if region.name in self._live_motion_ocr_attempted:
+                        continue
+                    pending_changes += 1
+                    if pending_changes < 3:
+                        self._live_change_streak[region.name] = pending_changes
+                        # Let animated subtitles settle before OCR. Do not feed
+                        # these transition frames to the tracker as absences.
+                        continue
+                    self._live_change_streak.pop(region.name, None)
+                    self._live_motion_ocr_attempted.add(region.name)
+                elif pending_changes:
+                    self._live_change_streak.pop(region.name, None)
+                    self._live_motion_ocr_attempted.discard(region.name)
+                    # The first unchanged frame is the stable follow-up to the
+                    # movement episode, so inspect it once rather than waiting
+                    # for another detector change.
+                    changed = True
+                elif region.name in self._live_motion_ocr_attempted:
+                    self._live_motion_ocr_attempted.discard(region.name)
+                    changed = True
             stale = self.periodic_ocr_seconds > 0 and \
                 packet.source_time - self.last_ocr_at.get(region.name, float("-inf")) >= self.periodic_ocr_seconds
             if not changed and not stale:
@@ -179,7 +243,7 @@ class DialogueProcessor:
                 self._actions(region.name, actions, packet, source)
                 continue
             try:
-                lines = self.ocr.recognize(roi)
+                lines = self._recognize(roi)
                 self.ocr_calls += 1
                 self.last_ocr_at[region.name] = packet.source_time
                 self.last_ocr_region = region.name
@@ -221,11 +285,37 @@ class DialogueProcessor:
             self.trackers.pop(name, None)
             self.visual.reset(name)
             self.last_ocr_at.pop(name, None)
+            self._live_change_streak.pop(name, None)
+            self._live_motion_ocr_attempted.discard(name)
             self.inactive_regions.discard(name)
         for name, region in new.items():
             if name not in self.trackers:
                 self.trackers[name] = self._new_tracker(region)
         self.regions = incoming
+
+    def _recognize(self, image: np.ndarray) -> list[OcrLine]:
+        started = time.perf_counter()
+        try:
+            return self.ocr.recognize(image)
+        finally:
+            elapsed = time.perf_counter() - started
+            self.ocr_ms_last = elapsed * 1000
+            self.ocr_ms_total += self.ocr_ms_last
+            self.ocr_ms_count += 1
+
+    def _record_detection_time(self, elapsed: float) -> None:
+        self.detection_ms_last = elapsed * 1000
+        self.detection_ms_total += self.detection_ms_last
+        self.detection_ms_count += 1
+
+    def _performance_metrics(self, source: FrameSource | None) -> dict:
+        return {
+            "detection_ms_last": self.detection_ms_last,
+            "detection_ms_avg": self.detection_ms_total / self.detection_ms_count if self.detection_ms_count else 0.0,
+            "ocr_ms_last": self.ocr_ms_last,
+            "ocr_ms_avg": self.ocr_ms_total / self.ocr_ms_count if self.ocr_ms_count else 0.0,
+            "frames_dropped": int(getattr(source, "frames_dropped", 0) or 0),
+        }
 
     def _new_tracker(self, region: Region) -> DialogueTracker:
         detection = self.settings.get("detection", {})
@@ -308,24 +398,31 @@ class DialogueProcessor:
         region = next((item for item in self.regions if item.name == draft.get("region_name")), None)
         if region:
             detection = region.character_detection or {}
+            character_source = None
             if detection.get("enabled"):
                 character, speech_text = self._detect_inline_character(
                     str(draft.get("original_text") or draft.get("processed_text") or ""), detection)
                 if character:
                     draft["character"] = character
                     draft["processed_text"] = speech_text
-                elif detection.get("color_rules"):
-                    color_name = self._detect_character_color(best_frame.image,
-                                                              tracker_candidate.bbox,
-                                                              detection.get("color_rules", []))
-                    if color_name:
-                        draft["character"] = color_name
-                if draft.get("character") and region.roi_id:
+                    character_source = "prefix"
+            color_rules = detection.get("color_rules", [])
+            color_enabled = detection.get("color_enabled", bool(color_rules))
+            if not draft.get("character") and color_enabled and color_rules:
+                color_name = self._detect_character_color(best_frame.image,
+                                                          tracker_candidate.bbox,
+                                                          color_rules)
+                if color_name:
+                    draft["character"] = color_name
+                    character_source = "color"
+            if draft.get("character"):
+                if region.roi_id:
                     detected_name = str(draft["character"]).strip()[:120]
                     ensure_profile = getattr(self.store, "ensure_roi_character", None)
                     if ensure_profile and detected_name:
-                        note = ("Identificado automaticamente no texto da legenda ou pela cor "
-                                f"configurada na ROI {region.name}, em {best_frame.source_time:.3f} s. "
+                        source_description = "pela cor das letras" if character_source == "color" else "pelo divisor no texto"
+                        note = (f"Identificado automaticamente {source_description} da legenda "
+                                f"na ROI {region.name}, em {best_frame.source_time:.3f} s. "
                                 "Confira a grafia e anexe manualmente uma foto e um MP3 ou WAV de "
                                 "referência de voz quando estiverem disponíveis.")
                         try:
@@ -337,7 +434,7 @@ class DialogueProcessor:
                     draft["ocr_observations"].append({
                         "kind": "speaker", "source_time": best_frame.source_time,
                         "text": draft["character"], "confidence": tracker_candidate.confidence,
-                        "bbox": list(tracker_candidate.bbox), "source": "prefix_or_color",
+                        "bbox": list(tracker_candidate.bbox), "source": character_source or "character_detection",
                     })
         if region and region.speaker_enabled:
             bounds = region.speaker_bounds(best_frame.image, best_frame.source_time)
@@ -345,7 +442,7 @@ class DialogueProcessor:
                 x0, y0, x1, y1 = bounds
                 speaker_crop = best_frame.image[y0:y1, x0:x1]
                 try:
-                    speaker_lines = self.ocr.recognize(speaker_crop)
+                    speaker_lines = self._recognize(speaker_crop)
                     self.ocr_calls += 1
                     speaker_text = " ".join(line.text for line in speaker_lines).strip()
                     speaker_confidence = sum(line.confidence for line in speaker_lines) / len(speaker_lines) if speaker_lines else 0
@@ -414,7 +511,23 @@ class DialogueProcessor:
             "best_frame_path": best_path,
             "assets": assets,
         })
-        event_id, duplicate = self.store.add_event(self.session_id, draft, self.replace_scope)
+        resume_event_ids = self._resume_event_candidates.pop(str(draft.get("region_id") or ""), [])
+        event_id = None
+        if resume_event_ids:
+            reconnect = getattr(self.store, "reconnect_interrupted_event", None)
+            if reconnect:
+                event_id = reconnect(self.session_id, resume_event_ids, draft)
+        duplicate = bool(event_id)
+        if not event_id:
+            if resume_event_ids:
+                event_id, duplicate = self.store.add_event(
+                    self.session_id, draft, self.replace_scope, exclude_event_ids=resume_event_ids)
+            else:
+                event_id, duplicate = self.store.add_event(self.session_id, draft, self.replace_scope)
+        if self.resume_reconciliation_active:
+            persist_candidates = getattr(self.store, "save_runtime_resume_candidates", None)
+            if persist_candidates:
+                persist_candidates(self.session_id, self.pending_resume_event_ids)
         self.events_created += int(not duplicate)
         self.events_deduplicated += int(duplicate)
         return event_id
@@ -423,11 +536,16 @@ class DialogueProcessor:
     def _detect_inline_character(text: str, detection: dict) -> tuple[str | None, str]:
         if not detection.get("prefix_before_colon", True):
             return None, text
-        match = re.match(r"^\s*([\wÀ-ÖØ-öø-ÿ][\wÀ-ÖØ-öø-ÿ .’'\-]{0,47})\s*:\s*(.+?)\s*$", text, re.UNICODE)
-        if not match:
+        delimiter = str(detection.get("delimiter", ":") or ":")
+        if len(delimiter) != 1 or delimiter.isspace():
             return None, text
-        name = re.sub(r"\s+", " ", match.group(1)).strip(" .-_")
-        speech = match.group(2).strip()
+        split_at = text.find(delimiter)
+        if split_at < 0:
+            return None, text
+        raw_name, speech = text[:split_at].strip(), text[split_at + 1:].strip()
+        if len(raw_name) > 48 or not re.fullmatch(r"[\wÀ-ÖØ-öø-ÿ][\wÀ-ÖØ-öø-ÿ .’'\-]{0,47}", raw_name, re.UNICODE):
+            return None, text
+        name = re.sub(r"\s+", " ", raw_name).strip(" .-_")
         if not speech or not any(char.isalpha() for char in name):
             return None, text
         return name[:120], speech
@@ -448,22 +566,28 @@ class DialogueProcessor:
         if crop.size == 0:
             return None
         hsv = cv2.cvtColor(crop, cv2.COLOR_BGR2HSV)
-        pixels = crop[(hsv[:, :, 1] >= 45) & (hsv[:, :, 2] >= 70)]
+        pixels = crop[hsv[:, :, 2] >= 70].astype(np.float32)
         if pixels.size == 0:
             return None
-        observed = np.median(pixels, axis=0)
-        best: tuple[float, str] | None = None
+        min_pixels = max(2, int(np.ceil(crop.shape[0] * crop.shape[1] * 0.0005)))
+        best: tuple[int, float, str] | None = None
         for rule in rules:
             try:
                 raw = str(rule.get("color", "")).lstrip("#")
                 rgb = np.array([int(raw[i:i + 2], 16) for i in (0, 2, 4)], dtype=np.float32)
                 target_bgr = rgb[::-1]
-                distance = float(np.linalg.norm(observed - target_bgr))
-                if distance <= float(rule.get("tolerance", 100)) and (best is None or distance < best[0]):
-                    best = (distance, str(rule.get("name", "")))
+                distances = np.linalg.norm(pixels - target_bgr, axis=1)
+                matched = distances <= float(rule.get("tolerance", 100))
+                count = int(np.count_nonzero(matched))
+                if count < min_pixels:
+                    continue
+                mean_distance = float(np.mean(distances[matched]))
+                candidate = (count, -mean_distance, str(rule.get("name", "")))
+                if best is None or candidate[:2] > best[:2]:
+                    best = candidate
             except (ValueError, TypeError):
                 continue
-        return best[1] if best and best[1] else None
+        return best[2] if best and best[2] else None
 
     def _aligned_observations(self, observations: list[dict]) -> list[dict]:
         aligned = []
@@ -477,9 +601,14 @@ class DialogueProcessor:
 
     def _write_original_frame(self, image_dir: Path, prefix: str, kind: str,
                               packet: FramePacket, event_start: float) -> dict:
-        path = image_dir / f"{prefix}_{kind}_original.png"
+        # A resumed occurrence can be finalized more than once. Keep each
+        # final frame immutable so its metadata and content cannot drift apart.
+        suffix = f"_{uuid.uuid4().hex[:8]}" if kind == "best_final" else ""
+        path = image_dir / f"{prefix}_{kind}{suffix}_original.png"
+        path.parent.mkdir(parents=True, exist_ok=True)
         if not path.exists():
-            cv2.imwrite(str(path), packet.image, [cv2.IMWRITE_PNG_COMPRESSION, 2])
+            if not cv2.imwrite(str(path), packet.image, [cv2.IMWRITE_PNG_COMPRESSION, 2]):
+                raise RuntimeError("Não foi possível preservar o frame original.")
         return {"kind": kind, "path": path.relative_to(self.session_dir).as_posix(),
                 "source_time": packet.source_time,
                 "offset_ms": round((packet.source_time - event_start) * 1000),

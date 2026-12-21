@@ -10,7 +10,10 @@ import os
 import subprocess
 import sys
 import threading
+import time
 import uuid
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timezone
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any, Literal
@@ -30,24 +33,28 @@ from ..capture.session_manager import (DATA_DIR, SESSION_DIR, VIDEO_LIBRARY_DIR,
 from ..capture.video_plan import build_video_plan
 from ..capture.file_source import FileVideoSource
 from ..capture.youtube_source import YoutubeFrameSource
+from ..capture.youtube_download import browser_auth_status
 from ..capture.runtime_capture import RuntimeCaptureManager
 from ..capture.windows_graphics_capture import windows_graphics_capture_available
 from ..capture.runtime_windows import client_window
 from ..database.store import DubSyncStore
 from ..database.models import DubbingProject
 from ..dubbing.api import create_router as create_dubbing_router
+from ..dubbing.audio import audio_media_type
 from ..dubbing.jobs import DubbingWorker
-from ..dubbing.service import DubbingService
+from ..dubbing.service import DubbingError, DubbingService
 from ..integration.api import create_router as create_integration_router
 from ..integration.service import IntegrationService
 from ..detector.visual import Region, perceptual_hash
 from ..events.fine_sweep import run_fine_sweep
 from ..events.normalize import normalize_text
+from ..events.processor import DialogueProcessor
 from ..events.replacements import MAX_REPLACEMENT_RULES, MAX_REPLACEMENT_TEXT_LENGTH, apply_text_replacements
 from ..ocr.calibration import calibrate_video, test_connection
 from ..ocr.engine import OcrEngine
 from ..ocr.text_cleanup import strip_trailing_hud_artifacts
-from .settings import load_settings, openai_api_key, public_settings, save_settings
+from .settings import (load_settings, openai_api_key, public_settings, save_openai_api_key,
+                      save_openai_test_result, save_settings)
 from ..providers.docker import OmniVoiceDocker
 from ..projects.context import current_project_id, reset_project_context, set_project_context
 from ..projects.service import ProjectError, ProjectService
@@ -57,6 +64,28 @@ APP_DIR = Path(__file__).resolve().parent
 REVIEW_UI_DIR = APP_DIR.parent / "review_ui"
 DATA_DIR.mkdir(parents=True, exist_ok=True)
 store = DubSyncStore(DATA_DIR / "dubsync.sqlite3")
+store.backfill_real_capture_analyses()
+_calibration_jobs: dict[str, dict[str, Any]] = {}
+_calibration_jobs_lock = threading.Lock()
+_calibration_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="dubsync-calibration")
+
+
+def _preserve_checkpointed_runtime_sessions() -> None:
+    """Keep explicitly paused game captures resumable before SessionManager recovery."""
+    for session in store.sessions(limit=100_000):
+        config = session.get("config_json") or {}
+        checkpoint = config.get("runtime_checkpoint") if isinstance(config, dict) else None
+        if (session.get("source_type") == "game"
+                and session.get("state") in {"paused", "pausing", "running", "preparing"}
+                and isinstance(checkpoint, dict) and checkpoint.get("version") == 1
+                and isinstance(checkpoint.get("source_time"), (int, float))):
+            store.set_session_state(
+                session["session_id"], "runtime_interrupted",
+                "Serviço reiniciado. A captura pode continuar após selecionar novamente a janela do jogo.",
+            )
+
+
+_preserve_checkpointed_runtime_sessions()
 manager = SessionManager(store, settings_provider=load_settings)
 dubbing_service = DubbingService(store, DATA_DIR)
 dubbing_worker = DubbingWorker(dubbing_service)
@@ -64,8 +93,10 @@ dubbing_docker = OmniVoiceDocker(APP_DIR.parent, load_settings,
                                  project_data_root_provider=lambda: dubbing_service.project_data_root)
 project_service = ProjectService(store, DATA_DIR)
 project_storage = ProjectStorage(DATA_DIR)
-runtime_capture = RuntimeCaptureManager(store, DATA_DIR, load_settings, project_storage,
-                                       on_complete=lambda _session_id: manager._mark_idle())
+# Live game capture has an independent lifecycle from file/YouTube analysis.
+# Both flows persist sessions and dialogue events to the same project store, but
+# neither one should acquire or release the other's in-memory busy flag.
+runtime_capture = RuntimeCaptureManager(store, DATA_DIR, load_settings, project_storage)
 integration_service = IntegrationService(store, DATA_DIR)
 dubbing_worker.auto_publish_callback = integration_service.schedule_auto_publish
 
@@ -75,7 +106,7 @@ async def lifespan(_app: FastAPI):
     dubbing_service.initialize()
     integration_service.initialize()
     dubbing_worker.start()
-    if load_settings()["dubbing"].get("auto_start_docker"):
+    if load_settings()["dubbing"].get("auto_start_docker") and not dubbing_worker.is_paused():
         try:
             dubbing_docker.start()
         except Exception:
@@ -99,11 +130,17 @@ async def require_project_context(request: Request, call_next):
     path = request.url.path
     project_id = None
     if path.startswith("/api/"):
-        if path.startswith("/api/projects") or path in {
-            "/api/health", "/api/settings", "/api/settings/openai/test", "/api/local-picker",
+        if path == "/api/projects" or path == "/api/projects/" or (
+            path.startswith("/api/projects/") and len(path.strip("/").split("/")) == 3
+            and request.method == "POST"
+        ) or path in {
+            "/api/health", "/api/settings", "/api/settings/shortcuts",
+            "/api/settings/openai/test", "/api/settings/openai/key", "/api/local-picker",
         }:
             return await call_next(request)
-        project_id = (request.headers.get("x-dubsync-project") or request.query_params.get("project_id") or "").strip()
+        path_parts = path.strip("/").split("/")
+        project_id = (path_parts[2] if len(path_parts) >= 4 and path_parts[:2] == ["api", "projects"]
+                      else request.headers.get("x-dubsync-project") or request.query_params.get("project_id") or "").strip()
         if not project_id:
             return JSONResponse({"detail": "Abra um projeto antes de usar este recurso."}, status_code=428)
     elif path.startswith("/assets/"):
@@ -137,6 +174,7 @@ class YoutubePrepare(BaseModel):
     duration: float = Field(gt=0, le=14400)
     segment_duration_seconds: int = Field(default=60, ge=5, le=900)
     language: str = Field(default="en", min_length=2, max_length=16)
+    cookies_from_browser: Literal["none", "edge", "chrome", "firefox", "brave"] = "none"
 
 
 class YoutubeStart(BaseModel):
@@ -150,10 +188,15 @@ class FileStart(BaseModel):
     duration: float = Field(gt=0, le=14400)
     language: str = Field(default="en", min_length=2, max_length=16)
     regions: list[dict[str, Any]] = Field(default_factory=list)
+    project_video_id: str | None = Field(default=None, min_length=1, max_length=48)
 
 
 class RuntimeCaptureStart(BaseModel):
-    hwnd: int = Field(gt=0)
+    hwnd: int | None = Field(default=None, gt=0)
+    # Existing clients omit this and remain on the supported HWND flow.
+    source_kind: Literal["window", "monitor", "custom_area"] = "window"
+    monitor_index: int | None = Field(default=None, ge=1, le=64)
+    area_rect: dict[str, int] | None = None
     language: str = Field(default="en", min_length=2, max_length=16)
     # `fps` remains the analysis-rate field used by existing desktop clients.
     fps: float = Field(default=5.0, ge=1.0, le=20.0)
@@ -162,6 +205,13 @@ class RuntimeCaptureStart(BaseModel):
     regions: list[dict[str, Any]] = Field(default_factory=list, max_length=8)
     native_overlay: bool = False
     capture_backend: Literal["legacy", "windows_graphics_capture"] = "legacy"
+    new_real_analysis: bool = False
+
+
+class RuntimeCaptureResume(BaseModel):
+    hwnd: int | None = Field(default=None, gt=0)
+    source_kind: Literal["window", "monitor", "custom_area"] = "window"
+    monitor_index: int | None = Field(default=None, ge=1, le=64)
 
 
 class RuntimeCaptureRegions(BaseModel):
@@ -170,6 +220,10 @@ class RuntimeCaptureRegions(BaseModel):
 
 class RuntimeCalibrationConsent(BaseModel):
     consent_to_send_frames: bool = False
+
+
+class RuntimeTakePlaybackConfirmation(BaseModel):
+    confirmed: bool = False
 
 
 class RoiCharacterInput(BaseModel):
@@ -252,6 +306,15 @@ class SettingsBody(BaseModel):
     settings: dict[str, Any]
 
 
+class OpenAiKeyBody(BaseModel):
+    key: str | None = Field(default=None, max_length=512)
+
+
+class ShortcutSettingsBody(BaseModel):
+    bindings: dict[str, dict[str, Any]] = Field(default_factory=dict)
+    steps: dict[str, Any] = Field(default_factory=dict)
+
+
 class ProjectCreateBody(BaseModel):
     name: str = Field(min_length=1, max_length=160)
     game_title: str = Field(min_length=1, max_length=160)
@@ -283,12 +346,24 @@ class ProjectStatusBody(BaseModel):
     status: str = Field(pattern=r"^(active|paused|completed|archived)$")
 
 
+class ProjectVideoCreateBody(BaseModel):
+    source_type: Literal["file", "youtube"]
+    source_uri: str = Field(min_length=1, max_length=4096)
+    block_duration_seconds: float = Field(default=1200, ge=60, le=14400)
+    language: str = Field(default="en", min_length=2, max_length=16)
+    cookies_from_browser: Literal["none", "edge", "chrome", "firefox", "brave"] = "none"
+
+
 class CalibrationBody(BaseModel):
     session_id: str = Field(min_length=1, max_length=36)
     consent_to_send_frames: bool = False
     start_time: float | None = Field(default=None, ge=0)
     duration_seconds: int | None = Field(default=None, ge=3, le=30)
     sample_count: int | None = Field(default=None, ge=3, le=10)
+
+
+class OpenAiTestBody(BaseModel):
+    model: str | None = Field(default=None, min_length=1, max_length=120)
 
 
 class CalibrationApplyBody(BaseModel):
@@ -355,6 +430,115 @@ def get_project_summary(project_id: str):
     if not project:
         raise HTTPException(404, "Projeto não encontrado.")
     return project["summary"]
+
+
+@app.get("/api/projects/{project_id}/videos")
+def get_project_videos(project_id: str):
+    try:
+        result = project_service.project_video_progress(project_id)
+        active_states = {"queued", "downloading", "preparing", "running", "processing", "pausing", "stopping", "paused"}
+        for video in result["videos"]:
+            for block in video["blocks"]:
+                if block["state"] not in active_states:
+                    continue
+                try:
+                    live = manager.status(block["session_id"])
+                except Exception:
+                    live = None
+                if not live:
+                    continue
+                block["state"] = live.get("state") or block["state"]
+                if block["state"] == "complete":
+                    block["capture_percent"] = 100.0
+                    continue
+                progress = live.get("progress") or {}
+                total_frames = float(progress.get("frames_total") or 0)
+                analyzed_frames = float(progress.get("frames_analyzed") or 0)
+                total_bytes = float(progress.get("total_bytes") or 0)
+                downloaded_bytes = float(progress.get("downloaded_bytes") or 0)
+                if total_frames > 0:
+                    block["capture_percent"] = round(min(99.0, max(0.0,
+                        analyzed_frames * 100 / total_frames)), 1)
+                elif total_bytes > 0:
+                    block["capture_percent"] = round(min(99.0, max(0.0,
+                        downloaded_bytes * 100 / total_bytes)), 1)
+
+            video["blocks_completed"] = sum(block["state"] == "complete" for block in video["blocks"])
+            if video["blocks_total"]:
+                video["capture_percent"] = round(sum(float(block.get("capture_percent") or 0)
+                                                      for block in video["blocks"])
+                                                  / video["blocks_total"], 1)
+
+        summary = result["summary"]
+        summary["blocks_completed"] = sum(video["blocks_completed"] for video in result["videos"])
+        if summary["blocks_total"]:
+            summary["capture_percent"] = round(sum(float(block.get("capture_percent") or 0)
+                                                    for video in result["videos"] for block in video["blocks"])
+                                                / summary["blocks_total"], 1)
+        applicable = [summary[key] for key, denominator in (
+            ("capture_percent", summary["blocks_total"]),
+            ("confirmed_percent", summary["events_total"]),
+            ("dubbing_percent", summary["dubbing_eligible"]),
+        ) if denominator]
+        summary["progress_percent"] = round(sum(applicable) / len(applicable), 1) if applicable else 0.0
+        return result
+    except KeyError as exc:
+        raise HTTPException(404, "Projeto não encontrado.") from exc
+
+
+@app.post("/api/projects/{project_id}/videos", status_code=201)
+def add_project_video(project_id: str, body: ProjectVideoCreateBody):
+    try:
+        video = project_service.add_video(project_id, body.source_type, body.source_uri,
+                                          body.block_duration_seconds)
+        session = None
+        if body.source_type == "youtube":
+            try:
+                session = manager.prepare_youtube(
+                    body.source_uri, 0, body.block_duration_seconds, body.language,
+                    project_video_id=video["project_video_id"],
+                    cookies_from_browser=body.cookies_from_browser,
+                )
+            except Exception:
+                store.delete_project_video(video["project_video_id"], project_id)
+                raise
+        return {"video": store.project_video(video["project_video_id"], project_id), "session": session}
+    except KeyError as exc:
+        raise HTTPException(404, "Projeto não encontrado.") from exc
+    except ProjectError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(409, str(exc)) from exc
+
+
+@app.delete("/api/projects/{project_id}/videos/{project_video_id}")
+def delete_project_video_with_data(project_id: str, project_video_id: str):
+    video = store.project_video(project_video_id, project_id)
+    if video is None:
+        raise HTTPException(404, "Vídeo ou análise não encontrado neste projeto.")
+    with store.Session() as db:
+        from sqlalchemy import select
+        from ..database.models import SessionRecord
+        session_ids = db.scalars(select(SessionRecord.session_id).where(
+            SessionRecord.project_id == project_id,
+            SessionRecord.project_video_id == project_video_id,
+        )).all()
+    if any(runtime_capture.get(session_id) is not None for session_id in session_ids):
+        raise HTTPException(409, "Encerre a Captura Real desta análise antes de excluí-la.")
+    with manager.lock:
+        if any((job := manager.jobs.get(session_id)) is not None
+               and job.worker is not None and job.worker.is_alive()
+               for session_id in session_ids):
+            raise HTTPException(409, "Encerre o processamento deste vídeo antes de excluí-lo.")
+    try:
+        result = store.delete_project_video_with_data(project_video_id, project_id)
+    except KeyError as exc:
+        raise HTTPException(404, "Vídeo ou análise não encontrado neste projeto.") from exc
+    except (ValueError, RuntimeError) as exc:
+        raise HTTPException(409, str(exc)) from exc
+    if result["deleted_occurrences"]:
+        result["game_sync"] = integration_service.schedule_auto_publish(project_id)
+    return result
 
 
 @app.get("/api/projects/{project_id}/cover")
@@ -453,15 +637,84 @@ def update_settings(body: SettingsBody):
     return public_settings(save_settings(body.settings))
 
 
-@app.post("/api/settings/openai/test")
-def check_openai():
-    key = openai_api_key()
-    if not key:
-        raise HTTPException(400, "OPENAI_API_KEY não configurada no arquivo local do DubSync.")
+@app.put("/api/settings/shortcuts")
+def update_shortcuts(body: ShortcutSettingsBody):
+    settings = load_settings()
+    settings["shortcuts"] = {"bindings": body.bindings, "steps": body.steps}
+    return public_settings(save_settings(settings))
+
+
+@app.put("/api/settings/openai/key")
+def update_openai_key(body: OpenAiKeyBody, request: Request):
+    client_host = request.client.host if request.client else ""
+    if client_host not in {"127.0.0.1", "::1", "localhost", "testclient"}:
+        raise HTTPException(403, "A chave só pode ser alterada por uma conexão local.")
     try:
-        return test_connection(key, load_settings()["calibration"]["model"])
+        save_openai_api_key(body.key)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    return public_settings()
+
+
+@app.post("/api/settings/openai/test")
+def check_openai(body: OpenAiTestBody | None = None):
+    key = openai_api_key()
+    selected_model = (body.model.strip() if body and body.model else "") or load_settings()["calibration"]["model"]
+    tested_at = datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
+    if not key:
+        return save_openai_test_result(
+            ok=False, selected_model=selected_model, selected_model_available=False,
+            message="Chave OpenAI não configurada.", tested_at=tested_at)
+    try:
+        result = test_connection(key, selected_model)
+        available = bool(result.get("selected_model_available"))
+        message = (f"Conexão válida; {selected_model} disponível para esta chave." if available else
+                   f"A chave respondeu, mas {selected_model} não está disponível para esta chave.")
+        return {
+            **save_openai_test_result(
+                ok=available, selected_model=selected_model, selected_model_available=available,
+                message=message, tested_at=tested_at),
+            "models_available": int(result.get("models_available", 0)),
+        }
     except RuntimeError as exc:
-        raise HTTPException(502, str(exc)) from exc
+        message = str(exc).replace(key, "[chave ocultada]")[:300]
+        return save_openai_test_result(
+            ok=False, selected_model=selected_model, selected_model_available=False,
+            message=f"Falha ao testar a conexão: {message}", tested_at=tested_at)
+
+
+def _update_calibration_job(job_id: str, **values: Any) -> None:
+    with _calibration_jobs_lock:
+        job = _calibration_jobs.get(job_id)
+        if job is not None:
+            job.update(values)
+
+
+def _run_calibration_job(job_id: str, video_path: Path, start: float, duration: int,
+                         count: int, model: str, language: str, regions: list[dict],
+                         settings: dict, key: str, reviewed_events: list[dict]) -> None:
+    _update_calibration_job(job_id, status="running", progress_percent=1,
+                            stage="Iniciando a calibração visual…")
+    try:
+        def report(percent: int, stage: str) -> None:
+            _update_calibration_job(job_id, progress_percent=percent, stage=stage)
+
+        result = calibrate_video(video_path, start, duration, count, model, language,
+                                 regions, settings, key, progress=report,
+                                 reviewed_events=reviewed_events)
+        _update_calibration_job(job_id, status="completed", progress_percent=100,
+                                stage="Calibração concluída. Confira a concordância e a sugestão.",
+                                result=result)
+    except ValueError as exc:
+        _update_calibration_job(job_id, status="failed", stage="A amostra não pôde ser analisada.",
+                                error=str(exc))
+    except RuntimeError as exc:
+        _update_calibration_job(job_id, status="failed", stage="A calibração foi interrompida por um erro.",
+                                error=str(exc))
+    except Exception as exc:
+        logging.getLogger(__name__).exception("Falha inesperada na calibração visual")
+        _update_calibration_job(job_id, status="failed", stage="A calibração encontrou um erro inesperado.",
+                                error=str(exc)[:500])
 
 
 @app.post("/api/settings/calibrate")
@@ -491,14 +744,38 @@ def calibrate_settings(body: CalibrationBody):
     if duration < 3:
         raise HTTPException(400, "Restam menos de três segundos no trecho para calibrar.")
     settings = load_settings()
-    try:
-        return calibrate_video(Path(video_path), start, duration, count,
-                               settings["calibration"]["model"], session["language"],
-                               config.get("regions", []), settings, key)
-    except ValueError as exc:
-        raise HTTPException(400, str(exc)) from exc
-    except RuntimeError as exc:
-        raise HTTPException(502, str(exc)) from exc
+    reviewed_events = [event for event in store.events(session_id=body.session_id)
+                       if event.get("review_status") in {"accepted", "corrected"}
+                       and isinstance(event.get("end_time"), (int, float))
+                       and float(event["end_time"]) >= start
+                       and float(event.get("start_time") or 0) <= start + duration]
+    job_id = uuid.uuid4().hex
+    now = time.monotonic()
+    with _calibration_jobs_lock:
+        for old_id, old_job in list(_calibration_jobs.items()):
+            if now - old_job.get("created_monotonic", now) > 3600:
+                _calibration_jobs.pop(old_id, None)
+        _calibration_jobs[job_id] = {
+            "job_id": job_id, "status": "queued", "progress_percent": 0,
+            "stage": "Aguardando o início da análise…", "result": None, "error": None,
+            "project_id": current_project_id(), "created_monotonic": now,
+        }
+    _calibration_executor.submit(
+        _run_calibration_job, job_id, Path(video_path), start, duration, count,
+        settings["calibration"]["model"], session["language"],
+        config.get("regions", []), settings, key, reviewed_events)
+    return {"job_id": job_id, "status": "queued", "progress_percent": 0,
+            "stage": "Aguardando o início da análise…"}
+
+
+@app.get("/api/settings/calibrate/{job_id}")
+def calibration_status(job_id: str):
+    with _calibration_jobs_lock:
+        job = _calibration_jobs.get(job_id)
+        if job is None or job.get("project_id") != current_project_id():
+            raise HTTPException(404, "Calibração não encontrada ou expirada.")
+        return {key: value for key, value in job.items()
+                if key not in {"created_monotonic", "project_id"}}
 
 
 @app.post("/api/settings/calibration/apply")
@@ -522,7 +799,9 @@ def apply_calibration(body: CalibrationApplyBody):
             regions.append(suggestion)
         config["regions"] = regions
     proposed = dict(body.settings)
-    proposed.setdefault("review", load_settings()["review"])
+    current_settings = load_settings()
+    for section in current_settings:
+        proposed.setdefault(section, current_settings[section])
     clean = save_settings(proposed)
     if body.region:
         store.update_session_config(body.session_id, config)
@@ -552,11 +831,20 @@ def get_file_preview(path: str = Query(min_length=1), start: float = Query(defau
 def prepare_youtube(body: YoutubePrepare):
     try:
         return manager.prepare_youtube(body.url, body.start, body.duration, body.language,
-                                       body.segment_duration_seconds)
+                                       body.segment_duration_seconds,
+                                       cookies_from_browser=body.cookies_from_browser)
     except ValueError as exc:
         raise HTTPException(400, str(exc)) from exc
     except Exception as exc:
         raise HTTPException(500, str(exc)) from exc
+
+
+@app.get("/api/youtube/auth-status")
+def youtube_auth_status(request: Request, browser: str = Query(min_length=1, max_length=20)):
+    client_host = request.client.host if request.client else ""
+    if client_host not in {"127.0.0.1", "::1", "localhost", "testclient"}:
+        raise HTTPException(403, "A sessão do navegador só pode ser verificada localmente.")
+    return browser_auth_status(browser)
 
 
 @app.get("/api/youtube/coverage")
@@ -604,7 +892,8 @@ def stop_youtube(session_id: str):
 @app.post("/api/file/start")
 def start_file(body: FileStart):
     try:
-        return manager.start_file(body.path, body.start, body.duration, body.language, body.regions)
+        return manager.start_file(body.path, body.start, body.duration, body.language, body.regions,
+                                  project_video_id=body.project_video_id)
     except (ValueError, FileNotFoundError) as exc:
         raise HTTPException(400, str(exc)) from exc
     except Exception as exc:
@@ -682,6 +971,14 @@ def get_roi_characters(roi_id: str = Query(min_length=1, max_length=96)):
 @app.get("/api/roi-characters/colors")
 def get_roi_character_colors():
     return {"characters": store.roi_character_colors()}
+
+
+@app.get("/api/roi-characters/{character_id}/usage")
+def get_roi_character_usage(character_id: str):
+    usage = store.roi_character_usage(character_id)
+    if usage is None:
+        raise HTTPException(404, "Personagem não encontrado neste projeto.")
+    return usage
 
 
 def roi_character_payload(item: dict) -> dict:
@@ -871,9 +1168,30 @@ def list_sessions():
     for session in store.sessions():
         active = manager.status(session["session_id"])
         live_job = runtime_capture.get(session["session_id"])
-        if live_job:
+        live_job_running = bool(live_job and live_job.worker and live_job.worker.is_alive())
+        if live_job_running:
             active = {**session, **live_job.state()}
-        result.append(active or session)
+        item = dict(active or session)
+        config = dict(item.get("config_json") or {})
+        checkpoint = config.get("runtime_checkpoint")
+        capture_source = dict(config.get("capture_source") or {"kind": "window"})
+        source_kind = str(capture_source.get("kind") or "window")
+        recoverable = (item.get("source_type") == "game"
+                       and item.get("state") in {"paused", "runtime_interrupted"}
+                       and isinstance(checkpoint, dict) and checkpoint.get("version") == 1
+                       and isinstance(checkpoint.get("source_time"), (int, float)))
+        item.update({
+            "runtime_resume_available": recoverable,
+            "recoverable": recoverable,
+            "needs_window_rebind": recoverable and not live_job_running and source_kind == "window",
+            "needs_source_rebind": recoverable and not live_job_running,
+            "runtime_checkpoint": checkpoint if recoverable else None,
+            "capture_source": capture_source,
+            "runtime_window": ({"title": config.get("window_title"),
+                                "process_name": config.get("process_name")}
+                               if recoverable else {}),
+        })
+        result.append(item)
     return {"sessions": result}
 
 
@@ -895,34 +1213,65 @@ def runtime_capture_processes():
     return {"windows": runtime_capture.processes()}
 
 
+@app.get("/api/runtime-capture/monitors")
+def runtime_capture_monitors():
+    return {"monitors": runtime_capture.monitors()}
+
+
 @app.get("/api/runtime-capture/capabilities")
 def runtime_capture_capabilities():
+    wgc_available = os.name == "nt" and windows_graphics_capture_available()
     return {"native_overlay": True, "roi_enabled_locked": True,
             "review_popup": True,
-            "windows_graphics_capture": os.name == "nt" and windows_graphics_capture_available()}
+            "windows_graphics_capture": wgc_available,
+            "capture_sources": {
+                "window": {"available": os.name == "nt"},
+                "monitor": {
+                    "available": wgc_available,
+                    "reason": None if wgc_available else "Windows Graphics Capture não está disponível neste serviço."
+                },
+                "custom_area": {
+                    "available": wgc_available,
+                    "reason": None if wgc_available else "Windows Graphics Capture não está disponível neste serviço."
+                }
+            }}
 
 
 @app.post("/api/runtime-capture/start", status_code=201)
 def start_runtime_capture(body: RuntimeCaptureStart, request: Request):
     if os.name != "nt":
         raise HTTPException(501, "Captura Real sobre janela está disponível no Windows.")
-    window = client_window(body.hwnd)
-    if not window or not any(int(item.get("hwnd", 0)) == body.hwnd
-                             for item in runtime_capture.processes()):
-        raise HTTPException(400, "A janela selecionada não está visível ou não pertence a um processo de jogo disponível.")
-    with manager.lock:
-        if manager.busy:
-            raise HTTPException(409, "Encerre a sessão de captura atual antes de iniciar Captura Real.")
-        manager.busy = True
+    if body.source_kind == "window":
+        if body.hwnd is None:
+            raise HTTPException(400, "Selecione uma janela visível do jogo.")
+        window = client_window(body.hwnd)
+        if not window or not any(int(item.get("hwnd", 0)) == body.hwnd
+                                 for item in runtime_capture.processes()):
+            raise HTTPException(400, "A janela selecionada não está visível ou não pertence a um processo de jogo disponível.")
+        if body.monitor_index is not None or body.area_rect is not None:
+            raise HTTPException(400, "A fonte Janela não aceita monitor ou área personalizada.")
+    else:
+        if body.hwnd is not None:
+            raise HTTPException(400, "Monitor e Área personalizada não aceitam HWND.")
+        if body.monitor_index is None:
+            raise HTTPException(400, "Selecione um monitor para iniciar a Captura Real.")
+        if body.source_kind == "monitor" and body.area_rect is not None:
+            raise HTTPException(400, "A fonte Monitor inteiro não aceita um recorte personalizado.")
+        if body.source_kind == "custom_area" and body.area_rect is None:
+            raise HTTPException(400, "Informe a área personalizada em pixels.")
     try:
         result = runtime_capture.start(current_project_id(), body.hwnd, body.regions,
                                        body.language, body.fps,
                                        overlay_mode="native" if body.native_overlay else "python",
                                        capture_backend=body.capture_backend,
-                                       capture_fps=body.capture_fps)
+                                       capture_fps=body.capture_fps,
+                                       source_kind=body.source_kind,
+                                       monitor_index=body.monitor_index,
+                                       area_rect=body.area_rect,
+                                       new_real_analysis=body.new_real_analysis)
         if body.native_overlay:
             result["overlay_mode"] = "native"
-            result["message"] = "A captura começou. O desktop nativo controla a faixa sobre o jogo; a tela não é espelhada no DubSync."
+            result["message"] = "A captura começou. O desktop nativo controla a faixa sobre a fonte; a tela não é espelhada no DubSync."
         else:
             command = [sys.executable, "-m", "Dupsync.capture.runtime_overlay",
                        "--session-id", result["session_id"],
@@ -933,13 +1282,12 @@ def start_runtime_capture(body: RuntimeCaptureStart, request: Request):
                                        close_fds=True, creationflags=creationflags)
             result["overlay_pid"] = overlay.pid
             result["overlay_mode"] = "python"
-            result["message"] = "A captura começou. A faixa de ferramentas ficará sobre o jogo; a tela do jogo não será espelhada no DubSync."
+            result["message"] = "A captura começou. A faixa de ferramentas ficará sobre a fonte; a tela não será espelhada no DubSync."
         return result
     except (ValueError, KeyError, OSError, RuntimeError) as exc:
         job = runtime_capture.get(locals().get("result", {}).get("session_id", ""))
         if job:
             job.source.stop()
-        manager._mark_idle()
         if isinstance(exc, KeyError):
             raise HTTPException(404, "Projeto ou janela não encontrado.") from exc
         raise HTTPException(400, str(exc)) from exc
@@ -953,23 +1301,235 @@ def _runtime_job_or_404(session_id: str):
     return job, session
 
 
+@app.get("/api/runtime-capture/{session_id}/preview")
+def runtime_capture_preview(session_id: str):
+    """Return only the latest active dialogue ROI, never the complete game frame."""
+    job, _session = _runtime_job_or_404(session_id)
+    crop = job.source.latest_dialogue_roi()
+    if crop is None:
+        return Response(status_code=204, headers={"Cache-Control": "no-store"})
+    encoded_ok, encoded = cv2.imencode(".png", crop)
+    if not encoded_ok:
+        raise HTTPException(500, "Não foi possível codificar a prévia da ROI de diálogo.")
+    return Response(content=encoded.tobytes(), media_type="image/png",
+                    headers={"Cache-Control": "no-store"})
+
+
 @app.get("/api/runtime-capture/{session_id}/status")
 def runtime_capture_status(session_id: str):
-    job, session = _runtime_job_or_404(session_id)
-    return {**session, **job.state()}
+    session = store.session(session_id)
+    if not session or session.get("source_type") != "game":
+        raise HTTPException(404, "Sessão de Captura Real não encontrada neste projeto.")
+    job = runtime_capture.get(session_id)
+    config = dict(session.get("config_json") or {})
+    capture_source = dict(config.get("capture_source") or {"kind": "window"})
+    source_kind = str(capture_source.get("kind") or "window")
+    checkpoint = config.get("runtime_checkpoint")
+    recoverable = (session.get("state") in {"paused", "runtime_interrupted"}
+                   and isinstance(checkpoint, dict) and checkpoint.get("version") == 1
+                   and isinstance(checkpoint.get("source_time"), (int, float)))
+    runtime_window = {"title": config.get("window_title"),
+                      "process_name": config.get("process_name")}
+    runtime_window = {key: value for key, value in runtime_window.items() if value}
+    if job and job.worker and job.worker.is_alive():
+        return {**session, **job.state(), "recoverable": False,
+                "needs_window_rebind": False, "needs_source_rebind": False,
+                "runtime_resume_available": False,
+                "checkpoint": checkpoint, "runtime_checkpoint": checkpoint,
+                "runtime_window": runtime_window, "capture_source": capture_source}
+    progress = {
+        "stage": "paused" if recoverable else session.get("state", "stopped"),
+        "current_source_time": float((checkpoint or {}).get("source_time") or 0.0),
+        "frames_seen": int((checkpoint or {}).get("frames_seen") or 0),
+        "frames_analyzed": int((checkpoint or {}).get("frames_analyzed") or 0),
+        "ocr_calls": int((checkpoint or {}).get("ocr_calls") or 0),
+        "ocr_failures": int((checkpoint or {}).get("ocr_failures") or 0),
+        "events_created": int((checkpoint or {}).get("events_created") or 0),
+        "activity_message": ((job.progress.get("activity_message") if job and recoverable else None) or
+                             ("Captura pausada; selecione novamente a fonte para continuar."
+                              if recoverable else "A Captura Real não está ativa neste serviço.")),
+    }
+    return {**session, "state": "paused" if recoverable else session.get("state"),
+            "progress": progress, "regions": config.get("regions") or [], "window": None,
+            "recoverable": recoverable,
+            "needs_window_rebind": recoverable and source_kind == "window",
+            "needs_source_rebind": recoverable,
+            "runtime_resume_available": recoverable,
+            "checkpoint": checkpoint, "runtime_checkpoint": checkpoint,
+            "runtime_window": runtime_window, "capture_source": capture_source}
 
 
 @app.get("/api/runtime-capture/{session_id}/pending")
 def runtime_capture_pending(session_id: str):
-    _runtime_job_or_404(session_id)
+    # Pending events are persisted in the project database. Keep this read
+    # available after a service restart even when the in-memory capture job is gone.
+    session = store.session(session_id)
+    if not session or session.get("source_type") != "game":
+        raise HTTPException(404, "Sessão de Captura Real não encontrada neste projeto.")
     pending = [item for item in store.events(session_id=session_id)
                if item.get("review_status") == "pending"]
-    return {"events": [{"event_id": item["event_id"], "sequence": item["sequence"],
-                        "start_time": item["start_time"], "end_time": item["end_time"],
-                        "original_text": item.get("original_text") or "",
-                        "processed_text": item.get("processed_text") or item.get("original_text") or "",
-                        "character": item.get("character") or ""}
-                       for item in pending[-20:]]}
+    def describe_event(item: dict) -> dict:
+        assets = item.get("assets_json") or []
+        image_paths = {
+            str(item.get(key)).strip()
+            for key in ("crop_path", "start_frame_path", "before_frame_path", "best_frame_path", "end_frame_path")
+            if item.get(key)
+        }
+        evidence_roles = {
+            key.removesuffix("_path")
+            for key in ("crop_path", "start_frame_path", "before_frame_path", "best_frame_path", "end_frame_path")
+            if item.get(key)
+        }
+        for asset in assets:
+            if not isinstance(asset, dict):
+                continue
+            path = str(asset.get("path") or "").strip()
+            if path:
+                image_paths.add(path)
+                role = str(asset.get("image_role") or asset.get("kind") or "").strip()
+                if role:
+                    evidence_roles.add(role)
+        observations = item.get("ocr_observations_json") or []
+        confidence = item.get("confidence")
+        return {
+            "event_id": item["event_id"], "sequence": item["sequence"],
+            "start_time": item["start_time"], "end_time": item["end_time"],
+            "original_text": item.get("original_text") or "",
+            "processed_text": item.get("processed_text") or item.get("original_text") or "",
+            "character": item.get("character") or "",
+            "ocr_confidence": float(confidence) if isinstance(confidence, (int, float)) else None,
+            "ocr_observation_count": len(observations),
+            "text_phash": item.get("text_phash") or None,
+            "context_phash": item.get("context_phash") or None,
+            "evidence_image_count": len(image_paths),
+            "evidence_roles": sorted(evidence_roles),
+        }
+
+    return {"events": [describe_event(item) for item in pending[-20:]]}
+
+
+@app.get("/api/runtime-capture/{session_id}/match/{event_id}")
+def runtime_capture_dialogue_match(session_id: str, event_id: str):
+    """Return an informational fuzzy suggestion for a pending live OCR event."""
+    _job, session = _runtime_job_or_404(session_id)
+    event = store.event(event_id)
+    if (event is None or event.get("session_id") != session_id
+            or event.get("review_status") != "pending"):
+        raise HTTPException(404, "Fala pendente não encontrada nesta sessão.")
+    original_text = str(event.get("original_text") or "")
+    processed_text = str(event.get("processed_text") or original_text)
+    project_id = str(session.get("project_id") or current_project_id())
+    comparison_candidates = list(dict.fromkeys(
+        value.strip() for value in (processed_text, original_text) if value and value.strip()
+    ))
+    match_started = time.perf_counter()
+    ranked = [(store.match_dialogue_catalog(
+        candidate, project_id, character_hint=event.get("character")), candidate)
+        for candidate in comparison_candidates]
+    best_match, comparison_text = max(
+        ranked, key=lambda item: float((item[0] or {}).get("score") or 0), default=(None, processed_text)
+    )
+    match_elapsed_ms = round((time.perf_counter() - match_started) * 1000.0, 3)
+    result = {"event_id": event_id, "ocr_text": original_text,
+              "comparison_text": comparison_text, "match": best_match,
+              "take_playback": _runtime_approved_take_playback_status(
+                  session, event, best_match)}
+    result["match_elapsed_ms"] = match_elapsed_ms
+    return result
+
+
+def _runtime_approved_take_playback_status(session: dict, event: dict,
+                                           match: dict | None) -> dict:
+    """Resolve one safe, approved take for manual playback from the live review popup."""
+    unavailable = {"available": False, "reason": "no_match"}
+    if not match:
+        return unavailable
+    if match.get("ambiguous") or match.get("strength") != "strong" or float(match.get("score") or 0) < 90:
+        return {"available": False, "reason": "match_not_confident"}
+    if (str(event.get("character") or "").strip()
+            and not bool(match.get("character_match"))):
+        return {"available": False, "reason": "character_mismatch"}
+
+    project_id = str(session.get("project_id") or "")
+    line_id = str(match.get("line_id") or "")
+    if not project_id or not line_id or project_id != current_project_id():
+        return {"available": False, "reason": "project_mismatch"}
+
+    from sqlalchemy import select
+    from ..database.models import AudioTake, DialogueLine, DialogueOccurrence
+
+    with store.Session() as db:
+        rows = db.execute(
+            select(AudioTake.take_id, AudioTake.occurrence_id)
+            .join(DialogueOccurrence, DialogueOccurrence.occurrence_id == AudioTake.occurrence_id)
+            .join(DialogueLine, DialogueLine.line_id == DialogueOccurrence.line_id)
+            .where(DialogueLine.project_id == project_id,
+                   DialogueLine.line_id == line_id,
+                   AudioTake.line_id == line_id,
+                   AudioTake.status == "approved",
+                   AudioTake.audio_master_path.is_not(None))
+            .order_by(AudioTake.version.desc(), AudioTake.take_id)
+        ).all()
+    if not rows:
+        return {"available": False, "reason": "no_approved_take"}
+    if len(rows) != 1:
+        return {"available": False, "reason": "multiple_approved_takes"}
+
+    take_id, occurrence_id = rows[0]
+    try:
+        audio_path = dubbing_service.audio_file(take_id)
+    except (DubbingError, ValueError, OSError):
+        return {"available": False, "reason": "approved_audio_missing"}
+    if not audio_path.is_file():
+        return {"available": False, "reason": "approved_audio_missing"}
+    return {"available": True, "reason": None, "take_id": take_id,
+            "occurrence_id": occurrence_id, "dub_text": match.get("dub_text") or ""}
+
+
+@app.post("/api/runtime-capture/{session_id}/events/{event_id}/take-playback")
+def runtime_capture_play_approved_take(session_id: str, event_id: str,
+                                       body: RuntimeTakePlaybackConfirmation):
+    """Return audio only after an explicit UI confirmation and a fresh safe-match check."""
+    if not body.confirmed:
+        raise HTTPException(400, "Confirme o disparo manual do take antes de solicitar o áudio.")
+    _job, session = _runtime_job_or_404(session_id)
+    event = store.event(event_id)
+    if (event is None or event.get("session_id") != session_id
+            or event.get("review_status") != "pending"):
+        raise HTTPException(404, "Fala pendente não encontrada nesta sessão.")
+    original_text = str(event.get("original_text") or "")
+    processed_text = str(event.get("processed_text") or original_text)
+    project_id = str(session.get("project_id") or current_project_id())
+    comparison_candidates = list(dict.fromkeys(
+        value.strip() for value in (processed_text, original_text) if value and value.strip()
+    ))
+    ranked = [(store.match_dialogue_catalog(candidate, project_id,
+                                            character_hint=event.get("character")), candidate)
+              for candidate in comparison_candidates]
+    match, _comparison_text = max(
+        ranked, key=lambda item: float((item[0] or {}).get("score") or 0),
+        default=(None, processed_text),
+    )
+    availability = _runtime_approved_take_playback_status(session, event, match)
+    if not availability["available"]:
+        raise HTTPException(409, {"code": availability["reason"],
+                                  "message": "Não há um take aprovado e inequívoco para esta fala."})
+    take_id = availability["take_id"]
+    try:
+        path = dubbing_service.audio_file(take_id)
+    except (DubbingError, ValueError, OSError) as exc:
+        raise HTTPException(409, {"code": "approved_audio_missing",
+                                  "message": "O áudio aprovado não está mais disponível."}) from exc
+    logging.getLogger(__name__).info(
+        "Runtime capture requested explicitly confirmed local playback: session=%s event=%s take=%s",
+        session_id, event_id, take_id,
+    )
+    return FileResponse(path, media_type=audio_media_type(path), filename=f"{take_id}{path.suffix}",
+                        content_disposition_type="inline", headers={
+                            "Cache-Control": "private, no-store",
+                            "X-DubSync-Take-Id": take_id,
+                            "X-DubSync-Occurrence-Id": availability["occurrence_id"],
+                        })
 
 
 @app.post("/api/runtime-capture/{session_id}/calibrate")
@@ -1030,8 +1590,35 @@ def pause_runtime_capture(session_id: str):
 
 
 @app.post("/api/runtime-capture/{session_id}/resume")
-def resume_runtime_capture(session_id: str):
-    _runtime_job_or_404(session_id)
+def resume_runtime_capture(session_id: str, body: RuntimeCaptureResume | None = None):
+    session = store.session(session_id)
+    if not session or session.get("source_type") != "game":
+        raise HTTPException(404, "Sessão de Captura Real não encontrada neste projeto.")
+    job = runtime_capture.get(session_id)
+    if not job or not job.worker or not job.worker.is_alive():
+        if body is None:
+            raise HTTPException(409, "Selecione novamente a fonte da captura para retomar esta sessão.")
+        if body.source_kind == "window":
+            if body.hwnd is None:
+                raise HTTPException(400, "Selecione novamente a janela do jogo para retomar esta captura.")
+            window = client_window(body.hwnd)
+            if not window or not any(int(item.get("hwnd", 0)) == body.hwnd
+                                     for item in runtime_capture.processes()):
+                raise HTTPException(400, "A janela selecionada não está visível ou não pertence a um processo de jogo disponível.")
+        elif body.hwnd is not None or body.monitor_index is None:
+            raise HTTPException(400, "Selecione novamente o monitor usado por esta captura.")
+        try:
+            config = dict(session.get("config_json") or {})
+            saved_source = dict(config.get("capture_source") or {"kind": "window"})
+            if body.source_kind != str(saved_source.get("kind") or "window"):
+                raise HTTPException(400, "Selecione novamente o mesmo tipo de fonte salvo nesta sessão.")
+            return runtime_capture.resume_from_checkpoint(
+                session_id, current_project_id(), body.hwnd, body.source_kind,
+                body.monitor_index)
+        except (ValueError, KeyError, OSError, RuntimeError) as exc:
+            if isinstance(exc, KeyError):
+                raise HTTPException(404, "Sessão pausada não encontrada neste projeto.") from exc
+            raise HTTPException(409, str(exc)) from exc
     try:
         return runtime_capture.resume(session_id)
     except KeyError as exc:
@@ -1071,6 +1658,19 @@ def delete_capture_block(session_id: str):
     except RuntimeError as exc:
         raise HTTPException(409, str(exc)) from exc
     if result["deleted_occurrences"]:
+        result["game_sync"] = integration_service.schedule_auto_publish(current_project_id())
+    return result
+
+
+@app.delete("/api/sessions/{session_id}/events")
+def clear_cancelled_capture_events(session_id: str):
+    try:
+        result = manager.clear_stopped_session_events(session_id)
+    except KeyError as exc:
+        raise HTTPException(404, "Bloco não encontrado neste projeto.") from exc
+    except (ValueError, RuntimeError) as exc:
+        raise HTTPException(409, str(exc)) from exc
+    if result["deleted_events"]:
         result["game_sync"] = integration_service.schedule_auto_publish(current_project_id())
     return result
 
@@ -1356,8 +1956,10 @@ def list_events(session_id: str | None = None, status: str | None = None,
                 emotion: str | None = Query(default=None, max_length=120)):
     events = store.events(session_id, status, min_confidence, character, emotion)
     occurrence_ids = store.event_occurrence_ids([event["event_id"] for event in events])
+    game_trigger_ids = store.event_game_trigger_ids([event["event_id"] for event in events])
     for event in events:
         event["occurrence_ids"] = occurrence_ids.get(event["event_id"], [])
+        event["game_trigger_ids"] = game_trigger_ids.get(event["event_id"], [])
     return {"events": events}
 
 
@@ -1425,6 +2027,16 @@ def bulk_discard_events(body: BulkEventSelection):
         raise HTTPException(400, str(exc)) from exc
 
 
+@app.post("/api/events/bulk-reopen")
+def bulk_reopen_events(body: BulkEventSelection):
+    try:
+        return {"reopened": store.bulk_reopen(body.event_ids)}
+    except KeyError as exc:
+        raise HTTPException(404, "Um dos eventos selecionados não existe.") from exc
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+
 @app.post("/api/events/bulk-delete")
 def permanently_delete_events(body: BulkEventSelection):
     if not load_settings()["review"].get("permanent_discard", False):
@@ -1482,6 +2094,19 @@ def create_manual_event(body: ManualEventBody):
         raise HTTPException(404, "Sessão não encontrada.") from exc
 
 
+def _union_ocr_line_bbox(lines, offset_x: int, offset_y: int,
+                         fallback: tuple[int, int, int, int]) -> tuple[int, int, int, int]:
+    boxes = [line.bbox for line in lines if getattr(line, "bbox", None) and
+             line.bbox[2] > line.bbox[0] and line.bbox[3] > line.bbox[1]]
+    if not boxes:
+        return fallback
+    left = offset_x + min(box[0] for box in boxes)
+    top = offset_y + min(box[1] for box in boxes)
+    right = offset_x + max(box[2] for box in boxes)
+    bottom = offset_y + max(box[3] for box in boxes)
+    return left, top, right - left, bottom - top
+
+
 @app.post("/api/sessions/{session_id}/ocr-at-time")
 def recognize_manual_dialogue_at_time(session_id: str, body: EventAtTime):
     session = store.session(session_id)
@@ -1522,10 +2147,16 @@ def recognize_manual_dialogue_at_time(session_id: str, body: EventAtTime):
                 continue
             processed = (strip_trailing_hud_artifacts(raw) if
                          settings.get("ocr", {}).get("strip_trailing_hud_artifacts") else raw)
+            detection = region.character_detection or {}
+            inline_character, inline_speech = DialogueProcessor._detect_inline_character(raw, detection)
+            if detection.get("enabled") and inline_character:
+                processed = (strip_trailing_hud_artifacts(inline_speech) if
+                             settings.get("ocr", {}).get("strip_trailing_hud_artifacts") else inline_speech)
             processed = apply_text_replacements(
                 processed, store.project_text_replacements(session.get("project_id"))
             )
             confidence = sum(line.confidence for line in lines) / len(lines) if lines else 0.0
+            text_bbox = _union_ocr_line_bbox(lines, x0, y0, (x0, y0, x1 - x0, y1 - y0))
             useful_characters = sum(character.isalnum() for character in processed)
             candidates.append({
                 "raw_text": raw,
@@ -1539,6 +2170,7 @@ def recognize_manual_dialogue_at_time(session_id: str, body: EventAtTime):
                 "region_id": region.roi_id or item.get("roi_id"),
                 "region_name": region.name,
                 "useful_characters": useful_characters,
+                "_text_bbox": text_bbox,
                 "_region": region,
             })
         if not candidates:
@@ -1558,16 +2190,45 @@ def recognize_manual_dialogue_at_time(session_id: str, body: EventAtTime):
                 "bbox": [x0, y0, x1 - x0, y1 - y0],
                 "region_id": region.roi_id or item.get("roi_id"),
                 "region_name": region.name, "useful_characters": 0,
+                "_text_bbox": (x0, y0, x1 - x0, y1 - y0),
                 "_region": region,
             })
         best = max(candidates, key=lambda item: (item["useful_characters"], item["confidence"]))
         best.pop("useful_characters", None)
+        color_bbox = best.pop("_text_bbox", tuple(best.get("bbox") or (0, 0, 0, 0)))
         region = best.pop("_region", None)
+        detection = (region.character_detection or {}) if region else {}
+        inline_character, inline_speech = DialogueProcessor._detect_inline_character(
+            str(best.get("raw_text") or ""), detection)
+        if detection.get("enabled") and inline_character:
+            processed = (strip_trailing_hud_artifacts(inline_speech) if
+                         settings.get("ocr", {}).get("strip_trailing_hud_artifacts") else inline_speech)
+            best["processed_text"] = apply_text_replacements(
+                processed, store.project_text_replacements(session.get("project_id"))
+            )
+        color_rules = detection.get("color_rules", [])
+        color_enabled = detection.get("color_enabled", bool(color_rules))
+        color_character = (DialogueProcessor._detect_character_color(packet.image, color_bbox, color_rules)
+                           if color_enabled and color_rules else None)
         speaker_result = {"text": "", "confidence": 0.0, "candidate": None,
                           "profile_id": None, "bbox": None,
-                          "configured": bool(region and region.speaker_enabled and region.speaker_region)}
+                          "configured": bool((region and region.speaker_enabled and region.speaker_region)
+                                              or (detection.get("enabled") and detection.get("prefix_before_colon"))
+                                              or (color_enabled and color_rules))}
+        if detection.get("enabled") and inline_character:
+            speaker_result.update({"text": inline_character,
+                                   "confidence": best.get("confidence", 0.0),
+                                   "candidate": inline_character[:120],
+                                   "bbox": best.get("bbox"),
+                                   "source": "inline_prefix"})
+        elif color_character:
+            speaker_result.update({"text": color_character,
+                                   "confidence": best.get("confidence", 0.0),
+                                   "candidate": color_character[:120],
+                                   "bbox": list(color_bbox),
+                                   "source": "text_color"})
         if speaker_result["configured"]:
-            speaker_bounds = region.speaker_bounds(packet.image, packet.source_time)
+            speaker_bounds = region.speaker_bounds(packet.image, packet.source_time) if region else None
             if speaker_bounds:
                 sx0, sy0, sx1, sy1 = speaker_bounds
                 if sx1 > sx0 and sy1 > sy0:
@@ -1672,6 +2333,7 @@ def retry_event_ocr(event_id: str, body: EventAtTime):
                             if item.get("roi_id") == event.get("region_id")), None)
         if region_data is None:
             region_data = next((item for item in configured_regions if item.get("enabled", True)), None)
+        region = None
         if region_data:
             region = Region.from_dict(region_data, 0, float(session["source_start"]))
             x0, y0, x1, y1 = region.bounds(packet.image, packet.source_time)
@@ -1688,10 +2350,16 @@ def retry_event_ocr(event_id: str, body: EventAtTime):
         raw = " ".join(line.text for line in lines).strip()
         processed = (strip_trailing_hud_artifacts(raw) if
                      settings.get("ocr", {}).get("strip_trailing_hud_artifacts") else raw)
+        detection = (region.character_detection or {}) if region else {}
+        inline_character, inline_speech = DialogueProcessor._detect_inline_character(raw, detection)
+        if detection.get("enabled") and inline_character:
+            processed = (strip_trailing_hud_artifacts(inline_speech) if
+                         settings.get("ocr", {}).get("strip_trailing_hud_artifacts") else inline_speech)
         processed = apply_text_replacements(
             processed, store.project_text_replacements(session.get("project_id"))
         )
         confidence = sum(line.confidence for line in lines) / len(lines) if lines else 0.0
+        text_bbox = _union_ocr_line_bbox(lines, x0, y0, (x0, y0, x1 - x0, y1 - y0))
         session_root = (store.session_asset_dir(event["session_id"])).resolve()
         image_dir = session_root / "images"
         image_dir.mkdir(parents=True, exist_ok=True)
@@ -1711,9 +2379,29 @@ def retry_event_ocr(event_id: str, body: EventAtTime):
         }, _write_original_asset(image_dir, token, "ocr_retry_frame", packet,
                                  event["start_time"])]
         speaker_result = {"text": "", "confidence": 0.0, "candidate": None,
-                          "profile_id": None, "bbox": None, "configured": False}
-        if region_data and region.speaker_enabled and region.speaker_region:
-            speaker_result["configured"] = True
+                          "profile_id": None, "bbox": None,
+                          "configured": bool((region and region.speaker_enabled and region.speaker_region)
+                                              or (detection.get("enabled") and detection.get("prefix_before_colon"))
+                                              or (detection.get("color_enabled", bool(detection.get("color_rules")))
+                                                  and detection.get("color_rules")))}
+        if detection.get("enabled") and inline_character:
+            speaker_result.update({"text": inline_character,
+                                   "confidence": confidence,
+                                   "candidate": inline_character[:120],
+                                   "bbox": [x0, y0, x1 - x0, y1 - y0],
+                                   "source": "inline_prefix"})
+        else:
+            color_rules = detection.get("color_rules", [])
+            color_enabled = detection.get("color_enabled", bool(color_rules))
+            color_character = (DialogueProcessor._detect_character_color(packet.image, text_bbox, color_rules)
+                               if color_enabled and color_rules else None)
+            if color_character:
+                speaker_result.update({"text": color_character,
+                                       "confidence": confidence,
+                                       "candidate": color_character[:120],
+                                       "bbox": list(text_bbox),
+                                       "source": "text_color"})
+        if region and region.speaker_enabled and region.speaker_region:
             speaker_bounds = region.speaker_bounds(packet.image, packet.source_time)
             if speaker_bounds:
                 sx0, sy0, sx1, sy1 = speaker_bounds
@@ -1741,7 +2429,7 @@ def retry_event_ocr(event_id: str, body: EventAtTime):
                                          "timing_quality": packet.timing_quality,
                                          "timing_error_ms": packet.timing_error_ms,
                                          "image_role": "ocr_retry_speaker_crop"})
-                    if speaker_raw and speaker_confidence >= .45 and region.roi_id:
+                    if speaker_raw and speaker_confidence >= .45 and region and region.roi_id:
                         from rapidfuzz.fuzz import ratio, token_set_ratio
                         normalized_speaker = normalize_text(speaker_raw)
                         profiles = store.roi_characters(region.roi_id)

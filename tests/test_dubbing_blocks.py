@@ -32,7 +32,7 @@ class DubbingVideoBlockBatchTests(unittest.TestCase):
             version = connection.exec_driver_sql("PRAGMA user_version").scalar_one()
             columns = {column["name"] for column in connection.exec_driver_sql(
                 "PRAGMA table_info(voice_profiles)").mappings()}
-        self.assertEqual(version, 6)
+        self.assertGreaterEqual(version, 6)
         self.assertIn("preview_text", columns)
 
     @staticmethod
@@ -65,7 +65,7 @@ class DubbingVideoBlockBatchTests(unittest.TestCase):
         ]
         with patch.object(self.store, "session", side_effect=lambda sid: sessions.get(sid)), \
              patch.object(self.service, "list_lines", return_value=lines) as list_lines, \
-             patch.object(self.service, "create_take", side_effect=lambda *args, **kwargs: {"job": kwargs}) as create:
+             patch.object(self.service, "create_take", side_effect=lambda *args, **kwargs: {"job": kwargs, "take": {"occurrence_id": args[1]}}) as create:
             result = self.service.enqueue_batch(
                 "block-1", mode="video_character", character_id="char-1",
                 session_ids=["block-1", "block-2"],

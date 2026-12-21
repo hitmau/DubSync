@@ -15,6 +15,9 @@ class SessionRecord(Base):
     __tablename__ = "capture_sessions"
     session_id: Mapped[str] = mapped_column(String(36), primary_key=True)
     project_id: Mapped[str] = mapped_column(String(64), default="replaced", nullable=False, index=True)
+    project_video_id: Mapped[str | None] = mapped_column(
+        ForeignKey("project_videos.project_video_id"), nullable=True, index=True
+    )
     source_type: Mapped[str] = mapped_column(String(24), nullable=False)
     source_uri: Mapped[str] = mapped_column(Text, default="", nullable=False)
     source_start: Mapped[float] = mapped_column(Float, default=0.0, nullable=False)
@@ -150,6 +153,29 @@ class DubbingProject(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
     last_opened_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
+class ProjectVideoRecord(Base):
+    """A stable, ordered video part within a game/project."""
+    __tablename__ = "project_videos"
+    project_video_id: Mapped[str] = mapped_column(String(48), primary_key=True)
+    project_id: Mapped[str] = mapped_column(ForeignKey("projects.project_id"), index=True, nullable=False)
+    sequence_number: Mapped[int] = mapped_column(Integer, nullable=False)
+    title: Mapped[str] = mapped_column(String(240), default="", nullable=False)
+    source_type: Mapped[str] = mapped_column(String(24), nullable=False)
+    source_uri: Mapped[str] = mapped_column(Text, default="", nullable=False)
+    source_key: Mapped[str] = mapped_column(String(512), default="", nullable=False)
+    duration_seconds: Mapped[float | None] = mapped_column(Float, nullable=True)
+    block_duration_seconds: Mapped[float] = mapped_column(Float, default=1200.0, nullable=False)
+    first_session_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
+    status: Mapped[str] = mapped_column(String(24), default="planned", nullable=False)
+    metadata_json: Mapped[dict] = mapped_column(JSON, default=dict, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    __table_args__ = (
+        UniqueConstraint("project_id", "sequence_number", name="uq_project_videos_sequence"),
+        Index("ix_project_videos_project_status", "project_id", "status"),
+    )
 
 
 class ProjectTextReplacementSettings(Base):
@@ -504,6 +530,116 @@ class InterpretationPreset(Base):
     intensity: Mapped[float] = mapped_column(Float, default=0.7, nullable=False)
     instruct: Mapped[str] = mapped_column(Text, nullable=False)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+
+
+class GameAudioScanRun(Base):
+    __tablename__ = "game_audio_scan_runs"
+    scan_id: Mapped[str] = mapped_column(String(48), primary_key=True)
+    project_id: Mapped[str] = mapped_column(ForeignKey("projects.project_id"), index=True, nullable=False)
+    root_path: Mapped[str] = mapped_column(Text, nullable=False)
+    game_version: Mapped[str | None] = mapped_column(String(80), nullable=True)
+    status: Mapped[str] = mapped_column(String(24), default="running", nullable=False, index=True)
+    started_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    archive_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    asset_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    bank_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    stream_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    error_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    summary_json: Mapped[dict] = mapped_column(JSON, default=dict, nullable=False)
+    error_message: Mapped[str | None] = mapped_column(Text, nullable=True)
+
+
+class GameAudioAsset(Base):
+    __tablename__ = "game_audio_assets"
+    asset_id: Mapped[str] = mapped_column(String(48), primary_key=True)
+    scan_id: Mapped[str] = mapped_column(ForeignKey("game_audio_scan_runs.scan_id"), index=True, nullable=False)
+    project_id: Mapped[str] = mapped_column(ForeignKey("projects.project_id"), index=True, nullable=False)
+    parent_asset_id: Mapped[str | None] = mapped_column(ForeignKey("game_audio_assets.asset_id"), index=True, nullable=True)
+    relative_path: Mapped[str] = mapped_column(Text, nullable=False)
+    physical_path: Mapped[str] = mapped_column(Text, nullable=False)
+    member_path: Mapped[str | None] = mapped_column(Text, nullable=True)
+    extension: Mapped[str] = mapped_column(String(16), default="", nullable=False, index=True)
+    asset_type: Mapped[str] = mapped_column(String(24), nullable=False, index=True)
+    container_type: Mapped[str] = mapped_column(String(24), default="filesystem", nullable=False)
+    size_bytes: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    sha256: Mapped[str | None] = mapped_column(String(64), nullable=True, index=True)
+    header_magic: Mapped[str | None] = mapped_column(String(16), nullable=True)
+    encryption: Mapped[str | None] = mapped_column(String(24), nullable=True)
+    compressed: Mapped[bool | None] = mapped_column(Boolean, nullable=True)
+    encrypted: Mapped[bool | None] = mapped_column(Boolean, nullable=True)
+    parse_status: Mapped[str] = mapped_column(String(32), default="not_parsed", nullable=False, index=True)
+    parse_message: Mapped[str | None] = mapped_column(Text, nullable=True)
+    metadata_json: Mapped[dict] = mapped_column(JSON, default=dict, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    __table_args__ = (
+        UniqueConstraint("scan_id", "relative_path", name="uq_game_audio_asset_scan_path"),
+        Index("ix_game_audio_asset_project_type", "project_id", "asset_type"),
+    )
+
+
+class GameAudioStream(Base):
+    __tablename__ = "game_audio_streams"
+    stream_record_id: Mapped[str] = mapped_column(String(48), primary_key=True)
+    asset_id: Mapped[str] = mapped_column(ForeignKey("game_audio_assets.asset_id"), index=True, nullable=False)
+    stream_index: Mapped[int] = mapped_column(Integer, nullable=False)
+    stream_id: Mapped[str] = mapped_column(String(16), nullable=False, index=True)
+    sample_count: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    sample_rate: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    channels: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    duration_ms: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    codec: Mapped[str | None] = mapped_column(String(40), nullable=True)
+    data_bytes: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    tags_json: Mapped[list] = mapped_column(JSON, default=list, nullable=False)
+    metadata_json: Mapped[dict] = mapped_column(JSON, default=dict, nullable=False)
+    __table_args__ = (
+        UniqueConstraint("asset_id", "stream_index", name="uq_game_audio_stream_asset_index"),
+        Index("ix_game_audio_stream_id_asset", "stream_id", "asset_id"),
+    )
+
+
+class GameAudioRelRecord(Base):
+    __tablename__ = "game_audio_rel_records"
+    rel_record_id: Mapped[str] = mapped_column(String(48), primary_key=True)
+    asset_id: Mapped[str] = mapped_column(ForeignKey("game_audio_assets.asset_id"), index=True, nullable=False)
+    entry_index: Mapped[int] = mapped_column(Integer, nullable=False)
+    entry_hash: Mapped[str] = mapped_column(String(16), nullable=False, index=True)
+    rel_type: Mapped[int] = mapped_column(Integer, nullable=False, index=True)
+    type_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    record_kind: Mapped[str] = mapped_column(String(32), default="entry", nullable=False, index=True)
+    data_offset: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    data_length: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    container_hash: Mapped[str | None] = mapped_column(String(16), nullable=True, index=True)
+    file_hash: Mapped[str | None] = mapped_column(String(16), nullable=True, index=True)
+    wave_slot_index: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    duration_ms: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    child_hashes_json: Mapped[list] = mapped_column(JSON, default=list, nullable=False)
+    hash_reference_json: Mapped[list] = mapped_column(JSON, default=list, nullable=False)
+    pack_reference_json: Mapped[list] = mapped_column(JSON, default=list, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    __table_args__ = (
+        UniqueConstraint("asset_id", "entry_index", name="uq_game_audio_rel_asset_entry"),
+        Index("ix_game_audio_rel_file_asset", "file_hash", "asset_id"),
+        Index("ix_game_audio_rel_entry_kind", "entry_hash", "record_kind"),
+    )
+
+
+class GameAudioDialogueLink(Base):
+    __tablename__ = "game_audio_dialogue_links"
+    link_id: Mapped[str] = mapped_column(String(48), primary_key=True)
+    occurrence_id: Mapped[str] = mapped_column(ForeignKey("dialogue_occurrences.occurrence_id"), index=True, nullable=False)
+    audio_asset_id: Mapped[str] = mapped_column(ForeignKey("game_audio_assets.asset_id"), index=True, nullable=False)
+    stream_record_id: Mapped[str | None] = mapped_column(ForeignKey("game_audio_streams.stream_record_id"), index=True, nullable=True)
+    status: Mapped[str] = mapped_column(String(24), default="candidate", nullable=False, index=True)
+    match_method: Mapped[str] = mapped_column(String(40), nullable=False)
+    confidence: Mapped[float] = mapped_column(Float, default=0.0, nullable=False)
+    evidence_json: Mapped[dict] = mapped_column(JSON, default=dict, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    __table_args__ = (
+        UniqueConstraint("occurrence_id", "audio_asset_id", "stream_record_id",
+                         name="uq_game_audio_dialogue_asset_stream"),
+        Index("ix_game_audio_dialogue_link_status_method", "status", "match_method"),
+    )
 
 
 Index("ix_dialogue_lines_character", DialogueLine.character_id)

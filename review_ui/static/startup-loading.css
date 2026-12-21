@@ -1,0 +1,62 @@
+#dubbingView { position: relative; }
+
+.dub-boot-overlay {
+  position: absolute;
+  inset: 0;
+  z-index: 60;
+  display: grid;
+  place-items: center;
+  background: rgba(8, 15, 27, .97);
+}
+
+.dub-boot-overlay[hidden] { display: none; }
+
+.dub-boot-card {
+  width: min(420px, calc(100% - 48px));
+  padding: 28px;
+  border: 1px solid #29415e;
+  border-radius: 12px;
+  background: #101b2b;
+  box-shadow: 0 16px 50px #0008;
+  text-align: center;
+}
+
+.dub-boot-mark {
+  display: grid;
+  place-items: center;
+  width: 40px;
+  height: 40px;
+  margin: 0 auto 15px;
+  border: 1px solid #4b9df1;
+  border-radius: 9px;
+  background: #1e68b2;
+  color: #fff;
+  font-size: 24px;
+  font-weight: 800;
+}
+
+.dub-boot-card h2 { margin: 0; font-size: 18px; }
+.dub-boot-card p { margin: 9px 0 0; color: #a7bad0; font-size: 12px; line-height: 1.5; }
+.dub-boot-card .button { margin-top: 19px; }
+.dub-boot-card .button[hidden] { display: none; }
+
+.dub-boot-progress {
+  height: 4px;
+  margin-top: 20px;
+  overflow: hidden;
+  border-radius: 4px;
+  background: #263a54;
+}
+
+.dub-boot-progress[hidden] { display: none; }
+.dub-boot-progress span {
+  display: block;
+  width: 38%;
+  height: 100%;
+  border-radius: inherit;
+  background: #4c9cff;
+  animation: dub-boot-sweep 1.3s ease-in-out infinite alternate;
+}
+
+@keyframes dub-boot-sweep { to { transform: translateX(165%); } }
+@media (prefers-reduced-motion: reduce) { .dub-boot-progress span { animation: none; width: 100%; } }

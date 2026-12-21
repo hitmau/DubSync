@@ -22,12 +22,13 @@ def block(number: int, path: str, start: float, duration: float, video_duration:
     return {"session_id": f"block-{number}", "source_type": "file", "state": "complete",
             "source_uri": path, "source_start": start, "requested_duration": duration,
             "language": "pt", "created_at": f"2026-10-12T00:{number:02d}:00",
-            "config_json": config}
+            "project_id": "replaced", "project_video_id": None, "config_json": config}
 
 
 class MemoryStore:
     def __init__(self, rows: list[dict]):
         self.rows = {row["session_id"]: copy.deepcopy(row) for row in rows}
+        self.project_videos = []
 
     def session(self, session_id: str) -> dict | None:
         row = self.rows.get(session_id)
@@ -38,6 +39,17 @@ class MemoryStore:
 
     def update_session_config(self, session_id: str, config: dict) -> None:
         self.rows[session_id]["config_json"] = copy.deepcopy(config)
+
+    def create_project_video(self, project_id: str, source_type: str, source_uri: str,
+                             source_key: str, title: str, duration_seconds: float,
+                             block_duration_seconds: float, status: str, metadata: dict) -> dict:
+        video = {"project_video_id": f"VID_{len(self.project_videos) + 1}",
+                 "project_id": project_id, "source_type": source_type, "source_uri": source_uri,
+                 "source_key": source_key, "title": title, "duration_seconds": duration_seconds,
+                 "block_duration_seconds": block_duration_seconds, "status": status,
+                 "metadata_json": metadata}
+        self.project_videos.append(video)
+        return video
 
 
 class VideoContinuationTests(unittest.TestCase):

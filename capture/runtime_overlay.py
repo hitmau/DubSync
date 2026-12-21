@@ -180,12 +180,20 @@ class RuntimeOverlay:
     def _toggle_pause(self):
         state = _request(self.api_base, self.project_id,
                          f"/api/runtime-capture/{self.session_id}/status")
+        if state.get("state") == "pausing":
+            self.pause_button.configure(text="… Pausando", state="disabled")
+            self.status_var.set("Finalizando o OCR do quadro atual para pausar")
+            return
         path = "resume" if state.get("state") == "paused" else "pause"
         result = _request(self.api_base, self.project_id,
                           f"/api/runtime-capture/{self.session_id}/{path}", "POST", {})
         paused = result.get("state") == "paused"
-        self.pause_button.configure(text="▶ Continuar" if paused else "Ⅱ Pausar")
-        self.status_var.set("Captura pausada" if paused else "Capturando frames do jogo")
+        pausing = result.get("state") == "pausing"
+        self.pause_button.configure(text="… Pausando" if pausing else
+                                    ("▶ Continuar" if paused else "Ⅱ Pausar"),
+                                    state="disabled" if pausing else "normal")
+        self.status_var.set("Finalizando o OCR do quadro atual para pausar" if pausing else
+                            ("Captura pausada" if paused else "Capturando frames do jogo"))
 
     def _stop(self):
         if not self.messagebox.askyesno("Encerrar Captura Real", "Salvar os diálogos atuais e encerrar esta captura?"):
@@ -220,6 +228,18 @@ class RuntimeOverlay:
         self.toolbar.geometry(f"+{left}+{top}")
 
     def _find_box(self, x: int, y: int) -> dict | None:
+        # Favor the closest visible corner grip so overlapping dialogue and
+        # speaker boxes can still be selected and edited independently.
+        grip = None
+        grip_distance = float("inf")
+        for box in self.boxes:
+            x0, y0, x1, y1 = box["rect"]
+            for gx, gy in ((x0, y0), (x1, y1)):
+                distance = (x - gx) ** 2 + (y - gy) ** 2
+                if distance <= 13 ** 2 and distance < grip_distance:
+                    grip, grip_distance = box, distance
+        if grip is not None:
+            return grip
         for box in reversed(self.boxes):
             x0, y0, x1, y1 = box["rect"]
             if x0 - 8 <= x <= x1 + 8 and y0 - 8 <= y <= y1 + 8:
@@ -294,7 +314,7 @@ class RuntimeOverlay:
                                      "motion": {"enabled": False, "keyframes": []},
                                      "speaker_enabled": False, "speaker_region": None,
                                      "character_detection": {"enabled": True, "prefix_before_colon": True,
-                                                              "color_rules": []}})
+                                                              "color_enabled": False, "color_rules": []}})
                 self.selected_roi = len(self.regions) - 1
             else:
                 region = self.regions[self.selected_roi]
@@ -314,12 +334,7 @@ class RuntimeOverlay:
         box = self._clamp_box(box)
         region = self.regions[drag["index"]]
         if drag["box_type"] == "dialogue":
-            old = {key: float(region.get(key, 0)) for key in ("x", "y", "width", "height")}
             region.update(box)
-            if region.get("speaker_enabled") and region.get("speaker_region"):
-                spec = region["speaker_region"]
-                spec["x"] += box["x"] - old["x"]
-                spec["y"] += box["y"] - old["y"]
         else:
             region["speaker_enabled"] = True
             region["speaker_region"] = box
@@ -400,12 +415,59 @@ class RuntimeOverlay:
         popup.title("Conferir fala · DubSync")
         popup.attributes("-topmost", True)
         popup.configure(bg="#111c2c")
-        popup.geometry(f"390x178+{int(self.window.get('left', 80) + self.window.get('width', 800) - 420)}+{int(self.window.get('top', 60) + 60)}")
+        popup.geometry(f"440x340+{int(self.window.get('left', 80) + self.window.get('width', 800) - 470)}+{int(self.window.get('top', 60) + 60)}")
         self.tk.Label(popup, text=f"Fala detectada · {float(event.get('start_time') or 0):.2f}s",
                       bg="#111c2c", fg="#8dbcf5", font=("Segoe UI", 10, "bold")).pack(anchor="w", padx=10, pady=(9, 2))
         if event.get("character"):
             self.tk.Label(popup, text=f"Personagem: {event['character']}", bg="#111c2c", fg="#b9c8db",
                           font=("Segoe UI", 9)).pack(anchor="w", padx=10)
+        match = event.get("dialogue_match")
+        if isinstance(match, dict):
+            match_box = self.tk.Frame(popup, bg="#17263a", highlightthickness=1,
+                                      highlightbackground="#395574", padx=8, pady=5)
+            match_box.pack(fill="x", padx=10, pady=(5, 2))
+            strength = match.get("strength")
+            heading = {"strong": "Provável fala do roteiro",
+                       "possible": "Possível fala do roteiro",
+                       "weak": "Sugestão fraca · confira com cuidado",
+                       "ambiguous": "Correspondência ambígua · confira contexto"}.get(strength, "Sugestão do roteiro")
+            accent = "#7bd7c0" if strength == "strong" else "#f0c96b" if strength in {"weak", "ambiguous"} else "#8dbcf5"
+            self.tk.Label(match_box, text=f"{heading} · {float(match.get('score') or 0):.1f}%",
+                          bg="#17263a", fg=accent, font=("Segoe UI", 9, "bold")).pack(anchor="w")
+            detail = str(match.get("source_text") or match.get("dub_text") or "")
+            if detail:
+                self.tk.Label(match_box, text=detail, bg="#17263a", fg="#e1eaf4",
+                              font=("Segoe UI", 9), wraplength=405, justify="left").pack(anchor="w", pady=(2, 0))
+            for alternative in (match.get("alternatives") or [])[:2]:
+                candidate_text = str(alternative.get("source_text") or alternative.get("dub_text") or "")
+                candidate_name = str(alternative.get("character") or "Outra fala possível")
+                line_id = str(alternative.get("line_id") or "")
+                occurrence = int(alternative.get("occurrence_count") or 0)
+                alternative_details = []
+                if line_id:
+                    alternative_details.append(f"linha {line_id[:8]}")
+                if occurrence:
+                    alternative_details.append(f"{occurrence} ocorrência(s)")
+                suffix = f" · {' · '.join(alternative_details)}" if alternative_details else ""
+                self.tk.Label(match_box,
+                              text=f"Outra possibilidade · {candidate_name} · {float(alternative.get('score') or 0):.1f}%{suffix}\n{candidate_text}",
+                              bg="#17263a", fg="#f0c96b", font=("Segoe UI", 8),
+                              wraplength=405, justify="left").pack(anchor="w", pady=(3, 0))
+            metadata = []
+            if match.get("character"):
+                metadata.append(f"Personagem: {match['character']}")
+            if match.get("occurrence_count"):
+                metadata.append(f"{int(match['occurrence_count'])} ocorrência(s) no roteiro")
+            metadata.append("Só sugestão; o OCR original não foi alterado.")
+            self.tk.Label(match_box, text=" · ".join(metadata), bg="#17263a", fg="#a7bad0",
+                          font=("Segoe UI", 8), wraplength=405, justify="left").pack(anchor="w", pady=(3, 0))
+        elif event.get("dialogue_match_unavailable"):
+            self.tk.Label(popup, text="Não foi possível consultar o roteiro agora; a revisão do OCR continua disponível.",
+                          bg="#111c2c", fg="#a7bad0", font=("Segoe UI", 8), wraplength=420,
+                          justify="left").pack(anchor="w", padx=10, pady=(4, 0))
+        elif event.get("dialogue_match") is None:
+            self.tk.Label(popup, text="Nenhuma fala correspondente encontrada no roteiro do projeto.",
+                          bg="#111c2c", fg="#a7bad0", font=("Segoe UI", 8)).pack(anchor="w", padx=10, pady=(4, 0))
         text = self.tk.Text(popup, height=3, wrap="word", bg="#0d1726", fg="#e7edf6",
                             insertbackground="white", relief="solid", bd=1)
         text.pack(fill="both", expand=True, padx=10, pady=5)
@@ -440,10 +502,14 @@ class RuntimeOverlay:
             self.regions = state.get("regions") or self.regions
             progress = state.get("progress") or {}
             is_paused = state.get("state") == "paused"
-            self.pause_button.configure(text="▶ Continuar" if is_paused else "Ⅱ Pausar")
+            is_pausing = state.get("state") == "pausing"
+            self.pause_button.configure(text="… Pausando" if is_pausing else
+                                        ("▶ Continuar" if is_paused else "Ⅱ Pausar"),
+                                        state="disabled" if is_pausing else "normal")
             if not self.editing:
-                self.status_var.set("Pausada" if is_paused else
-                                    f"Capturando · {int(progress.get('frames_seen') or 0)} frames · {float(progress.get('ocr_calls') or 0):.0f} OCR")
+                self.status_var.set("Finalizando OCR para pausar" if is_pausing else
+                                    ("Pausada" if is_paused else
+                                     f"Capturando · {int(progress.get('frames_seen') or 0)} frames · {float(progress.get('ocr_calls') or 0):.0f} OCR"))
             if self.window:
                 self.root.geometry(f"{int(self.window['width'])}x{int(self.window['height'])}+{int(self.window['left'])}+{int(self.window['top'])}")
                 self.toolbar.geometry(f"+{int(self.window['left']) + self._toolbar_offset[0]}+{int(self.window['top']) + self._toolbar_offset[1]}")
@@ -460,6 +526,16 @@ class RuntimeOverlay:
                                   if item["event_id"] not in self.seen_events), None)
                 if candidate:
                     self.seen_events.add(candidate["event_id"])
+                    try:
+                        match_response = _request(
+                            self.api_base, self.project_id,
+                            f"/api/runtime-capture/{self.session_id}/match/{candidate['event_id']}",
+                        )
+                        candidate["dialogue_match"] = match_response.get("match")
+                    except Exception:
+                        # Review remains available even if catalog matching is temporarily unavailable.
+                        candidate["dialogue_match"] = None
+                        candidate["dialogue_match_unavailable"] = True
                     self._show_popup(candidate)
         except (urllib.error.URLError, TimeoutError, OSError, ValueError) as exc:
             message = f"DubSync indisponível · {str(exc)[:90]}"

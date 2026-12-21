@@ -1,0 +1,13 @@
+:root {
+  --font-size-title: 31px;
+  --font-size-panel-title: 15px;
+  --font-size-subtitle: 13px;
+  --font-size-body: 12px;
+  --font-size-field: 11px;
+  --font-size-button: 11px;
+  --font-size-description: 10px;
+  --font-size-data: 11px;
+  --font-size-metadata: 10px;
+  --font-size-monospace: 10px;
+  --font-size-icon: 16px;
+}

@@ -19,7 +19,7 @@ from Dupsync.capture.session_manager import SessionManager
 from Dupsync.capture.youtube_source import youtube_watch_url
 from Dupsync.database.store import DubSyncStore
 from Dupsync.database.models import ReviewRecord
-from Dupsync.detector.visual import Region
+from Dupsync.detector.visual import Region, perceptual_hash
 from Dupsync.events.processor import DialogueProcessor
 from Dupsync.events.tracker import DialogueTracker
 from Dupsync.ocr.engine import OcrLine
@@ -175,6 +175,214 @@ class StoreSplitTests(unittest.TestCase):
             store.engine.dispose()
 
 
+class RuntimeEventResumeReconciliationTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.temporary = tempfile.TemporaryDirectory(prefix="dubsync-resume-event-")
+        self.store = DubSyncStore(Path(self.temporary.name) / "resume.sqlite3")
+        self.session_id = str(uuid.uuid4())
+        self.store.create_session(self.session_id, "game", "game://test", 0, 60, "en",
+                                  {"mode": "game_live"}, "runtime_interrupted")
+
+    def tearDown(self) -> None:
+        self.store.engine.dispose()
+        self.temporary.cleanup()
+
+    def _draft(self, start: float, *, region_id: str = "roi-1", text: str = "Stay close, we cannot stop.",
+               frame_id: int = 101, path: str = "images/resumed-start.png") -> dict:
+        return {
+            "start_time": start, "original_text": text, "processed_text": text,
+            "normalized_text": text.lower(), "confidence": .96,
+            "bbox_json": [100, 80, 250, 32], "text_phash": "0123456789abcdef",
+            "context_phash": "fedcba9876543210", "region_id": region_id,
+            "frame_id": frame_id,
+            "ocr_observations": [{"source_time": start + .1, "frame_id": frame_id + 1,
+                                  "text": text, "processed_text": text}],
+            "assets": [{"kind": "start", "path": path, "source_time": start}],
+            "start_frame_path": path,
+        }
+
+    def test_reconnects_only_checkpointed_dialogue_and_preserves_review_and_evidence(self) -> None:
+        original = self._draft(10.0, frame_id=100, path="images/original-start.png")
+        original["ocr_observations"] = [{"source_time": 10.2, "frame_id": 101, "text": original["original_text"]}]
+        original["assets"] = [{"kind": "start", "path": "images/original-start.png", "source_time": 10.0},
+                               {"kind": "end", "path": "images/interrupted-end.png", "source_time": 11.0}]
+        event_id, duplicate = self.store.add_event(self.session_id, original)
+        self.assertFalse(duplicate)
+        self.store.finish_event(event_id, 11.0, truncated=True)
+        reviewed = self.store.review(event_id, "correct", {"corrected_text": "Fique perto, não podemos parar."})
+        self.assertEqual(reviewed["corrected_text"], "Fique perto, não podemos parar.")
+
+        checkpoint = self.store.prepare_runtime_resume(
+            self.session_id, {"mode": "game_live"},
+            {"version": 1, "source_time": 11.0, "interrupted_event_ids": [event_id]},
+        )
+        self.assertEqual(checkpoint["interrupted_event_ids"], [event_id])
+        continuation = self._draft(11.5, frame_id=200)
+        resumed_id = self.store.reconnect_interrupted_event(
+            self.session_id, checkpoint["interrupted_event_ids"], continuation)
+
+        self.assertEqual(resumed_id, event_id)
+        event = self.store.event(event_id)
+        self.assertIsNone(event["end_time"])
+        self.assertFalse(event["truncated"])
+        self.assertEqual(event["start_time"], 10.0)
+        self.assertEqual(event["corrected_text"], "Fique perto, não podemos parar.")
+        self.assertEqual(event["review_status"], "corrected")
+        self.assertEqual(len(event["ocr_observations_json"]), 2)
+        self.assertIn("images/original-start.png", [item["path"] for item in event["assets_json"]])
+        self.assertIn("images/resumed-start.png", [item["path"] for item in event["assets_json"]])
+        self.assertIn("interruption_end", [item["kind"] for item in event["assets_json"]])
+        self.store.finish_event(event_id, 29.0)
+        self.assertEqual(len(self.store.events(self.session_id)), 1)
+        self.assertEqual(self.store.event(event_id)["end_time"], 29.0)
+
+    def test_mismatched_roi_expires_candidate_and_does_not_fall_back_to_global_dedup(self) -> None:
+        original = self._draft(10.0, frame_id=100, path="images/original-start.png")
+        event_id, _ = self.store.add_event(self.session_id, original)
+        self.store.finish_event(event_id, 11.0, truncated=True)
+        checkpoint = self.store.prepare_runtime_resume(
+            self.session_id, {"mode": "game_live"},
+            {"version": 1, "source_time": 11.0, "interrupted_event_ids": [event_id]},
+        )
+        other_roi = self._draft(11.5, region_id="roi-2", frame_id=200)
+        self.assertIsNone(self.store.reconnect_interrupted_event(
+            self.session_id, checkpoint["interrupted_event_ids"], other_roi))
+
+        new_id, duplicate = self.store.add_event(self.session_id, other_roi,
+                                                  exclude_event_ids=checkpoint["interrupted_event_ids"])
+        self.assertFalse(duplicate)
+        self.assertNotEqual(new_id, event_id)
+        self.assertEqual(len(self.store.events(self.session_id)), 2)
+        checkpoint = self.store.save_runtime_resume_candidates(self.session_id, [])
+        self.assertEqual(checkpoint, [new_id])
+
+    def test_dialogue_processor_reuses_interrupted_event_after_resume(self) -> None:
+        image = np.zeros((100, 240, 3), dtype=np.uint8)
+        source_hash = perceptual_hash(image[65:87, 20:200])
+        original = {
+            "start_time": 10.0, "original_text": "Stay close, we cannot stop.",
+            "processed_text": "Stay close, we cannot stop.", "normalized_text": "stay close we cannot stop",
+            "confidence": .95, "bbox_json": [20, 65, 180, 22], "text_phash": source_hash,
+            "region_id": "roi-1", "assets": [{"kind": "start", "path": "images/original.png",
+                                                  "source_time": 10.0}],
+        }
+        event_id, _ = self.store.add_event(self.session_id, original)
+        self.store.finish_event(event_id, 11.0, truncated=True)
+        checkpoint = self.store.prepare_runtime_resume(
+            self.session_id, {"mode": "game_live"},
+            {"version": 1, "source_time": 11.0, "interrupted_event_ids": [event_id]},
+        )
+
+        class Source:
+            is_live = False
+            frames_dropped = 0
+
+            def __init__(self, at):
+                self.at = at
+                self.frames_read = int(at * 8)
+                self.last_source_time = at
+
+            def iter_frames(self):
+                yield packet(self.at)
+
+            def frame_near(self, _source_time):
+                return packet(self.at)
+
+            def close(self):
+                pass
+
+        class Ocr:
+            def open(self):
+                pass
+
+            def recognize(self, _image):
+                return [OcrLine("Stay close, we cannot stop.", .96, (20, 65, 200, 87))]
+
+        processor = DialogueProcessor(
+            self.store, self.session_id, self.store.session_asset_dir(self.session_id),
+            [Region(0, 0, 1, 1, "dialogue", roi_id="roi-1")], "en", Ocr(),
+            settings={"detection": {"analysis_fps": 8, "stable_observations": 1}},
+            resume_event_ids=checkpoint["interrupted_event_ids"],
+        )
+        processor.last_packet_time = 11.0
+        result = processor.run(Source(11.5))
+
+        events = self.store.events(self.session_id)
+        self.assertEqual([event["event_id"] for event in events], [event_id])
+        self.assertEqual(events[0]["start_time"], 10.0)
+        self.assertEqual(events[0]["end_time"], 11.5)
+        self.assertTrue(events[0]["truncated"])
+        self.assertGreaterEqual(len(events[0]["ocr_observations_json"]), 1)
+        self.assertTrue(any(item.get("kind") == "resume_crop_original"
+                            for item in events[0]["assets_json"]))
+        self.assertEqual(result["events_created"], 0)
+        self.assertEqual(result["events_deduplicated"], 1)
+
+        checkpoint = self.store.persist_runtime_checkpoint(
+            self.session_id, {"version": 1, "source_time": 11.5, "frames_seen": 200}, [event_id])
+        checkpoint = self.store.prepare_runtime_resume(
+            self.session_id, {"mode": "game_live"}, checkpoint)
+        next_processor = DialogueProcessor(
+            self.store, self.session_id, self.store.session_asset_dir(self.session_id),
+            [Region(0, 0, 1, 1, "dialogue", roi_id="roi-1")], "en", Ocr(),
+            settings={"detection": {"analysis_fps": 8, "stable_observations": 1}},
+            resume_event_ids=checkpoint["interrupted_event_ids"],
+        )
+        next_processor.last_packet_time = 11.5
+        next_processor.run(Source(12.0))
+        final_rows = self.store.events(self.session_id)
+        self.assertEqual([event["event_id"] for event in final_rows], [event_id])
+        self.assertEqual(final_rows[0]["start_time"], 10.0)
+        self.assertEqual(final_rows[0]["end_time"], 12.0)
+
+    def test_same_phrase_without_intervening_subtitle_reuses_last_live_event(self) -> None:
+        original = self._draft(10.0, frame_id=100, path="images/original-start.png")
+        event_id, _ = self.store.add_event(self.session_id, original)
+        self.store.finish_event(event_id, 11.0, truncated=True)
+        checkpoint = self.store.prepare_runtime_resume(
+            self.session_id, {"mode": "game_live"},
+            {"version": 1, "source_time": 11.0, "interrupted_event_ids": [event_id]},
+        )
+
+        later_repetition = self._draft(18.0, frame_id=200, path="images/later-repeat.png")
+        self.assertIsNone(self.store.reconnect_interrupted_event(
+            self.session_id, checkpoint["interrupted_event_ids"], later_repetition))
+        new_id, duplicate = self.store.add_event(
+            self.session_id, later_repetition, exclude_event_ids=checkpoint["interrupted_event_ids"])
+
+        self.assertTrue(duplicate)
+        self.assertEqual(new_id, event_id)
+        self.assertEqual(len(self.store.events(self.session_id)), 1)
+
+        different_id, duplicate = self.store.add_event(
+            self.session_id, self._draft(20.0, text="A different subtitle now appears."))
+        self.assertFalse(duplicate)
+        self.store.finish_event(different_id, 21.0)
+        repeated_id, duplicate = self.store.add_event(self.session_id, self._draft(23.0))
+        self.assertFalse(duplicate)
+        self.assertNotEqual(repeated_id, event_id)
+
+    def test_repeated_best_final_frames_keep_unique_matching_image_evidence(self) -> None:
+        image_dir = self.store.session_asset_dir(self.session_id) / "images"
+        processor = DialogueProcessor(
+            self.store, self.session_id, self.store.session_asset_dir(self.session_id), [], "en",
+            settings={},
+        )
+        first = packet(10.0)
+        first.image[:] = 40
+        second = packet(10.5)
+        second.image[:] = 180
+
+        first_asset = processor._write_original_frame(image_dir, "event", "best_final", first, 9.0)
+        second_asset = processor._write_original_frame(image_dir, "event", "best_final", second, 9.0)
+        first_path = self.store.session_asset_dir(self.session_id) / first_asset["path"]
+        second_path = self.store.session_asset_dir(self.session_id) / second_asset["path"]
+
+        self.assertNotEqual(first_asset["path"], second_asset["path"])
+        self.assertNotEqual(first_path.read_bytes(), second_path.read_bytes())
+        self.assertEqual(second_asset["sha256"], __import__("hashlib").sha256(second_path.read_bytes()).hexdigest())
+
+
 class StoreConfidenceAndBulkActionTests(unittest.TestCase):
     def test_low_confidence_filter_and_bulk_discard_keep_review_history(self) -> None:
         with tempfile.TemporaryDirectory() as temp:
@@ -284,6 +492,13 @@ class EventFiltersAndPermanentDeletionTests(unittest.TestCase):
                     ReviewRecord.event_id.in_(event_ids), ReviewRecord.action == "bulk_accept"
                 )).all()
             self.assertEqual(actions, ["bulk_accept", "bulk_accept"])
+
+            self.assertEqual(store.bulk_reopen([event_ids[1]]), 1)
+            self.assertEqual([store.event(event_id)["review_status"] for event_id in event_ids], ["accepted", "pending"])
+            with store.Session() as db:
+                reopen = db.scalar(select(ReviewRecord).where(
+                    ReviewRecord.event_id == event_ids[1], ReviewRecord.action == "bulk_reopen"))
+            self.assertEqual(reopen.details_json["previous_status"], "accepted")
             store.engine.dispose()
 
 
@@ -311,6 +526,27 @@ class StoreMergeTests(unittest.TestCase):
 
 
 class CaptureRegressionTests(unittest.TestCase):
+    def test_live_ocr_delay_does_not_end_visible_subtitle(self) -> None:
+        class Source:
+            is_live = True
+
+            def iter_frames(self):
+                yield packet(1.0)
+                yield packet(2.0)
+
+            def close(self):
+                pass
+
+        class Ocr:
+            def open(self):
+                pass
+
+        processor = DialogueProcessor(None, "test", Path("."), [], "en", Ocr())
+        endings = []
+        processor._end_all = lambda at, truncated: endings.append((at, truncated))
+        processor.run(Source())
+        self.assertEqual(endings, [(2.0, True)])
+
     def test_processor_restarts_visual_detector_after_source_time_gap(self) -> None:
         class Source:
             def iter_frames(self):

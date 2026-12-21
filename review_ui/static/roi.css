@@ -18,3 +18,5 @@
 .roi-character-color-field{display:grid;grid-template-columns:minmax(0,1fr) 54px;align-items:center;gap:8px;color:#bfd0e4;font-size:9px}
 .roi-character-color-input{width:54px;height:28px;padding:2px;border:1px solid #435a76;border-radius:4px;background:#0d192a;cursor:pointer}
 .roi-character-color-input:focus-visible{outline:2px solid #8fc4ff;outline-offset:2px}
+
+.roi-prefix-options{display:flex;align-items:center;justify-content:space-between;gap:12px;margin-left:17px}.roi-prefix-check{margin-left:0!important}.roi-character-delimiter{display:flex;align-items:center;gap:7px;color:#a6b5c9;font-size:10px}.roi-character-delimiter input{width:42px;height:28px;border:1px solid #3c526e;border-radius:4px;background:#0d192a;color:#e2edf9;padding:3px 7px;text-align:center;font:12px "Segoe UI",Arial,sans-serif}.roi-character-delimiter input:disabled{opacity:.55}

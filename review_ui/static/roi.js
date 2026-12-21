@@ -210,7 +210,11 @@
     const characterDetection = region.character_detection || {};
     el("roiCharacterDetectionEnabled").checked = !!characterDetection.enabled;
     el("roiCharacterPrefixEnabled").checked = characterDetection.prefix_before_colon !== false;
+    el("roiCharacterDelimiter").value = String(characterDetection.delimiter || ":").slice(0, 1);
     renderCharacterColorRules(characterDetection.color_rules || []);
+    el("roiCharacterColorEnabled").checked = characterDetection.color_enabled === undefined
+      ? !!(characterDetection.color_rules || []).length : !!characterDetection.color_enabled;
+    updateDetectionControls();
     el("roiLifetimeRows").replaceChildren();
     el("roiMotionRows").replaceChildren();
     (region.lifetime?.windows || []).forEach((item) => row("lifetime", item));
@@ -261,6 +265,8 @@
     }));
     const speaker_region = checkedBox({ x: el("roiSpeakerX").value, y: el("roiSpeakerY").value,
       width: el("roiSpeakerW").value, height: el("roiSpeakerH").value }, "Área do personagem");
+    const delimiter = el("roiCharacterDelimiter").value;
+    if (el("roiCharacterDetectionEnabled").checked && el("roiCharacterPrefixEnabled").checked && delimiter.trim().length !== 1) throw new Error("Informe um único caractere divisor, como ‘:’.");
     const color_rules = [...el("roiCharacterColorRules").children].map((row) => ({
       name: row.children[0].value.trim(), color: row.children[1].value.toUpperCase(),
       tolerance: number(row.children[2].value || 100),
@@ -268,16 +274,29 @@
     if (color_rules.some((item) => !item.name || !validColor(item.color) || !Number.isFinite(item.tolerance) || item.tolerance < 0 || item.tolerance > 441)) {
       throw new Error("Cada regra de cor precisa de um personagem, uma cor e tolerância de 0 a 441.");
     }
+    if (el("roiCharacterColorEnabled").checked && !color_rules.length) throw new Error("Adicione ao menos uma associação de cor e personagem.");
     if (el("roiLifetimeEnabled").checked && !windows.length) throw new Error("Adicione pelo menos uma janela de tempo.");
     if (el("roiMotionEnabled").checked && !keyframes.length) throw new Error("Adicione pelo menos uma posição da ROI.");
     return { lifetime: { enabled: el("roiLifetimeEnabled").checked, windows },
       motion: { enabled: el("roiMotionEnabled").checked, keyframes },
       speaker_enabled: el("roiSpeakerEnabled").checked, speaker_region,
       character_detection: { enabled: el("roiCharacterDetectionEnabled").checked,
-        prefix_before_colon: el("roiCharacterPrefixEnabled").checked, color_rules } };
+        prefix_before_colon: el("roiCharacterPrefixEnabled").checked,
+        delimiter, color_enabled: el("roiCharacterColorEnabled").checked, color_rules } };
   }
   function close() { dialog.close(); }
   dialog.querySelectorAll(".roi-dialog-tab").forEach((button) => button.addEventListener("click", () => tab(button.dataset.roiTab)));
+  function updateDetectionControls() {
+    const enabled = el("roiCharacterDetectionEnabled").checked;
+    el("roiCharacterPrefixEnabled").disabled = !enabled;
+    el("roiCharacterDelimiter").disabled = !enabled || !el("roiCharacterPrefixEnabled").checked;
+    const colorEnabled = el("roiCharacterColorEnabled").checked;
+    el("roiAddCharacterColorRule").disabled = !colorEnabled;
+    el("roiCharacterColorRules").querySelectorAll("input,button").forEach((control) => { control.disabled = !colorEnabled; });
+  }
+  el("roiCharacterDetectionEnabled").addEventListener("change", updateDetectionControls);
+  el("roiCharacterPrefixEnabled").addEventListener("change", updateDetectionControls);
+  el("roiCharacterColorEnabled").addEventListener("change", updateDetectionControls);
   el("roiAddWindow").addEventListener("click", () => row("lifetime", { mode: "relative", start: 0, end: 60 }));
   el("roiAddPoint").addEventListener("click", () => row("motion", { mode: "relative", time: 0, ...regions[index] }));
   el("roiAddCharacterColorRule").addEventListener("click", () => renderCharacterColorRules([

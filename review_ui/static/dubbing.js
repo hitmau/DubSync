@@ -37,6 +37,7 @@
   let dubTimelineViews = {};
   let dubTimelineRange = { start: 0, end: 1, span: 1 };
   let dubTimelineMarquee = null, dubTimelinePinDrag = null, dubTimelineIgnoreClick = false, dubTimelineAnchor = "";
+  let mapLineIndexPromise = null, mapLineIndexBatchId = "", mapSelectionRevision = 0;
   try { dubTimelineViews = JSON.parse(localStorage.getItem(DUB_TIMELINE_VIEW_KEY) || "{}"); } catch { dubTimelineViews = {}; }
   const statusNames = {
     accepted: "aprovada", corrected: "corrigida", pending: "pendente", discarded: "descartada",
@@ -56,6 +57,19 @@
     node.classList.add("show");
     clearTimeout(toast.timer);
     toast.timer = setTimeout(() => node.classList.remove("show"), 3200);
+  }
+
+  function showBoot(message, failed = false) {
+    const overlay = $("#dubBootOverlay");
+    if (!overlay || state.loaded) return;
+    overlay.hidden = false;
+    $("#dubBootDetail").textContent = message;
+    $("#dubBootProgress").hidden = failed;
+    $("#dubBootRetry").hidden = !failed;
+  }
+
+  function reportDesktopLoad(message) {
+    try { window.chrome?.webview?.postMessage(message); } catch { /* navegador externo */ }
   }
 
   async function request(path, options = {}) {
@@ -924,6 +938,17 @@
   async function refreshDubbingBlockPlan(force = false) {
     const sessionId = state.selectedSessionId;
     const characterId = currentStudioCharacter()?.character_id || "";
+    const catalogSession = (state.overview?.sessions || []).find((item) => item.session_id === sessionId && item.catalog_only);
+    if (catalogSession) {
+      state.blockPlan = null; state.blockPlanSessionId = sessionId; state.blockPlanCharacterId = characterId;
+      $("#dubOverviewBlocks")?.replaceChildren(); $("#dubOverviewRuler")?.replaceChildren();
+      $("#dubOverviewCurrentLabel").textContent = catalogSession.story_ordered
+        ? `Bloco ${catalogSession.block_index} · ${catalogSession.catalog_name || "História"}`
+        : `${catalogSession.production_requires_order ? "Catálogo sem ordem validada" : "Catálogo"} · ${catalogSession.catalog_name || ""}`;
+      $("#dubOverviewProgressLabel").textContent = catalogSession.story_ordered ? "Ordem da cena validada · sem tempo global" : "Sem tempo de jogo";
+      const cursor = $("#dubOverviewCursor"); if (cursor) cursor.hidden = true;
+      return null;
+    }
     if (!sessionId) {
       state.blockPlan = null; state.blockPlanSessionId = ""; state.blockPlanCharacterId = "";
       state.blockPlanRootId = ""; state.videoBatchId = ""; state.videoBatchRootId = "";
@@ -1065,8 +1090,10 @@
 
   async function loadAll(preserveSelection = true) {
     if (state.loading) { state.refreshRequested = true; return; }
+    const initialLoad = !state.loaded;
     state.loading = true;
     try {
+      if (initialLoad) showBoot("Carregando personagens, sessões e roteiro…");
       const previousSessionId = state.selectedSessionId;
       const id = state.selectedSessionId || "";
       const overview = await request(`/overview${id ? `?session_id=${encodeURIComponent(id)}` : ""}`);
@@ -1079,15 +1106,25 @@
       renderCharacters();
       renderCharacterFilters();
       renderPresets(overview.presets || []);
+      if (initialLoad) showBoot("Organizando as falas e a timeline…");
       await loadLines(preserveSelection);
       await loadPlaybackLines();
       await refreshDubbingBlockPlan(true);
+      if (initialLoad) showBoot("Consultando o OmniVoice e a fila de produção…");
       await refreshProvider();
       await refreshQueue(false);
       state.loaded = true;
+      if (initialLoad) {
+        $("#dubBootOverlay").hidden = true;
+        reportDesktopLoad("dubsync:dubbing-ready");
+      }
     } catch (error) {
       toast(`Não foi possível abrir a Dublagem: ${error.message}`, true);
       setText("#dubListFooter", error.message);
+      if (initialLoad) {
+        showBoot(`Não foi possível carregar a Dublagem: ${error.message}`, true);
+        reportDesktopLoad(`dubsync:dubbing-error:${String(error.message).slice(0, 240)}`);
+      }
     } finally {
       state.loading = false;
       if (state.refreshRequested) {
@@ -1106,14 +1143,19 @@
     const select = $("#dubSessionFilter");
     const previous = state.selectedSessionId || select.value;
     select.replaceChildren();
+    const groups = new Map();
     for (const [position, item] of items.entries()) {
       const index = Number(item.block_index) || position + 1;
       const total = Number(item.block_total) || Math.max(index, items.length);
-      const blockLabel = `Bloco ${index}/${total}`;
+      const blockLabel = item.story_ordered ? `Bloco ${index}` : item.production_requires_order ? "Catálogo" : `Bloco ${index}/${total}`;
       const dateLabel = item.created_at ? new Date(item.created_at).toLocaleString("pt-BR") : "sessão";
-      const option = make("option", "", `${item.state === "complete" ? "✓" : "·"} ${blockLabel} · ${dateLabel} · ${item.line_count} ocorrências`);
+      const option = make("option", "", `${item.state === "complete" ? "✓" : "·"} ${blockLabel} · ${item.catalog_name || dateLabel} · ${item.line_count} ocorrências`);
       option.value = item.session_id;
-      select.append(option);
+      if (item.production_requires_order) {
+        const name = item.story_ordered ? "Produção cronológica · trechos validados" : "Catálogo · sequência ainda não validada";
+        if (!groups.has(name)) { const group = document.createElement("optgroup"); group.label = name; groups.set(name, group); select.append(group); }
+        groups.get(name).append(option);
+      } else select.append(option);
     }
     if (!items.length) {
       const option = make("option", "", "Sem sessão capturada");
@@ -1121,6 +1163,11 @@
       select.append(option);
     }
     select.value = items.some((item) => item.session_id === previous) ? previous : state.selectedSessionId;
+    const firstStory = items.find((item) => item.story_ordered);
+    if (firstStory) {
+      const key = `dubsync-story-order-v1:${window.DUBSYNC_PROJECT_ID || ""}`;
+      try { if (!localStorage.getItem(key)) { select.value = firstStory.session_id; localStorage.setItem(key, "selected"); } } catch (_) {}
+    }
     state.selectedSessionId = select.value;
     updateDeleteBlockButton(items);
   }
@@ -1181,6 +1228,7 @@
 
   function renderSummary(summary) {
     setText("#dubStatEligible", summary.eligible ?? 0);
+    setText("#dubStatRedubPending", summary.redub_pending ?? 0);
     setText("#dubStatGenerated", summary.generated ?? 0);
     setText("#dubStatReview", summary.review ?? 0);
     setText("#dubStatApproved", summary.approved ?? 0);
@@ -1240,6 +1288,10 @@
 
   async function loadPlaybackLines() {
     const sessionId = state.selectedSessionId;
+    if ((state.overview?.sessions || []).some((item) => item.session_id === sessionId && item.catalog_only)) {
+      state.playbackLines = []; state.playbackLinesSessionId = sessionId;
+      renderDubDialogueTimeline(); return;
+    }
     if (!sessionId) {
       state.playbackLines = [];
       state.playbackLinesSessionId = "";
@@ -1263,18 +1315,24 @@
 
   function lineStageStatus(item) {
     const take = item.takes?.[0];
+    if (take && item.game_installation?.take_id === take.take_id && item.game_installation?.status === "playback_verified") return { key: "ready", label: "✓ Confirmada no jogo", take, title: "Você confirmou a reprodução desta fala na cena do GTA V. O take e o pacote instalado foram preservados." };
+    if (take?.status === "generated" && item.game_installation?.take_id === take.take_id && item.game_installation?.status === "installed_unverified") return { key: "publishing", label: "◌ Instalado · teste pendente", take, title: "O pacote foi instalado na pasta mods. Ainda falta confirmar a reprodução dentro do GTA V." };
     if (take?.status === "generating") return { key: "generating", label: "◌ Gerando…", take, title: "O OmniVoice está criando o áudio. O arquivo ainda pode não estar disponível para reprodução." };
     if (take?.status === "queued") return { key: "queued", label: "◷ Na fila", take, title: "Esta fala aguarda sua vez na fila de geração." };
     if (take?.status === "error") return { key: "error", label: "⚠ Erro na geração", take, title: take.error_message || "A geração do áudio falhou. Abra o Take Studio para ver os detalhes e tentar novamente." };
+    if (take?.status === "generated" && item.production_order_required && !item.narrative_order) return { key: "review", label: "◌ Take gerado · sem ordem", take, title: "O áudio foi preservado, mas ainda falta validar sua posição na história e a cena que o utiliza." };
+    if (take?.status === "generated" && item.production_order_required) return { key: "review", label: "◌ Take pronto · enviar cena", take, title: "O áudio foi gerado. A montagem e o teste desta cena ainda precisam ser concluídos." };
     if (take?.status === "generated") return { key: "publishing", label: "◌ Aguardando envio ao jogo", take, title: "O áudio já foi gerado. DubSync ainda vai montar e ativar o pacote de falas no jogo." };
     if (take?.status === "review") return { key: "review", label: "◌ Em revisão", take, title: "O áudio foi gerado e aguarda revisão/aprovação antes de ser publicado no jogo." };
     if (take?.status === "publishing") return { key: "publishing", label: "◌ Sincronizando com o jogo…", take, title: "DubSync está incluindo este áudio no pacote do jogo e tentando ativá-lo. Ao concluir, o estado muda para pronto ou mostra a falha de envio." };
     if (take?.status === "publish_error") return { key: "error", label: "⚠ Falha ao enviar ao jogo", take, title: take.error_message ? `O áudio foi gerado, mas não entrou no jogo. Motivo: ${take.error_message}` : "O áudio foi gerado, mas não foi possível incluí-lo/ativá-lo no jogo. Abra o Take Studio para ver o diagnóstico." };
     if (take?.status === "ready") return { key: "ready", label: "✓ Pronta no jogo", take, title: "Take incluído no pacote ativo do jogo. A confirmação de reprodução depende de o jogo reconhecer a fala e iniciar o áudio." };
     if (take?.status === "approved") return { key: "ready", label: "✓ Take aprovado", take, title: "Take aprovado no DubSync. A aprovação, sozinha, não confirma que ele já foi ativado no pacote do jogo." };
-    if (take?.status === "cancelled") return { key: "cancelled", label: "○ Geração cancelada", take, title: take.error_message || "A geração foi cancelada antes de terminar; nenhum áudio novo foi produzido." };
-    if (take?.status === "superseded") return { key: "superseded", label: "↻ Substituída", take, title: "Uma versão mais recente substituiu este take." };
-    if (take?.status === "rejected") return { key: "rejected", label: "↻ Take rejeitado · pronto para refazer", take, title: "Este take foi rejeitado e não será usado no jogo. Gere outro para substituí-lo." };
+    if (["cancelled", "superseded", "rejected"].includes(take?.status)) return { key: "redub-pending", label: "◷ Pendente para redublagem", take, title: "O áudio anterior foi preservado no histórico. Esta fala aguarda uma nova geração com o texto revisado." };
+    if (item.production_order_required && item.narrative_order?.status !== "verified") return { key: "pending", label: "○ Sem ordem validada", take, title: "Esta fala está no catálogo. Sua posição na história ainda precisa ser validada antes da produção." };
+    if (item.catalog_only && !item.dub_text) return { key: "pending", label: "○ Aguardando tradução", take, title: "O catálogo tem texto em inglês, mas ainda não contém tradução para dublagem." };
+    if (item.catalog_only && !item.character_id) return { key: "pending", label: "○ Sem personagem", take, title: "O personagem e sua voz ainda precisam ser identificados para esta fala." };
+    if (item.catalog_only && item.editorial_status === "pending") return { key: "pending", label: "○ Revisão pendente", take, title: "O texto do catálogo aguarda revisão antes da geração." };
     if (item.editorial_status === "accepted") return { key: "ready-to-dub", label: "✓ Captura concluída · pronto para dublar", take, title: "A fala foi confirmada na Captura e pode ser enviada para geração." };
     if (item.editorial_status === "corrected") return { key: "corrected", label: "✎ Corrigido · pronto para dublar", take, title: "O texto foi corrigido e pode ser enviado para geração." };
     if (item.editorial_status === "discarded") return { key: "discarded", label: "○ Descartada", take, title: "Esta fala foi descartada na Captura e não entra na geração normal." };
@@ -1341,6 +1399,43 @@
     });
     button.addEventListener("keydown", (event) => event.stopPropagation());
     cell.append(button);
+    const generateButton = make("button", "button quiet dub-line-generate-button", "Gerar");
+    generateButton.type = "button";
+    const activeStatus = item.takes?.[0]?.status;
+    const busy = ["queued", "generating", "generated", "publishing", "review"].includes(activeStatus);
+    const orderPending = item.production_order_required && item.narrative_order?.status !== "verified";
+    generateButton.disabled = busy || orderPending;
+    generateButton.title = orderPending ? "Valide a posição desta fala na história antes de gerar." : busy ? "Esta fala já está na fila ou em sincronização."
+      : "Gerar uma nova dublagem desta fala com o perfil de voz vinculado.";
+    generateButton.setAttribute("aria-label", `Gerar dublagem da fala ${item.event?.sequence ?? item.occurrence_id}`);
+    generateButton.addEventListener("click", async (event) => {
+      event.preventDefault(); event.stopPropagation();
+      if (generateButton.disabled) return;
+      generateButton.disabled = true;
+      try {
+        const selected = await selectLine(item.occurrence_id);
+        if (!selected) { generateButton.disabled = false; return; }
+        const detail = state.selectedLine;
+        await request(`/lines/${encodeURIComponent(detail.line_id)}/takes`, { method: "POST", body: JSON.stringify({
+          occurrence_id: detail.occurrence_id,
+          voice_profile_id: detail.voice_profile_id || null,
+          speed: null,
+          manual_override: false,
+          generation_settings: findProfile(detail.voice_profile_id)?.generation_settings_json || {},
+        }) });
+        const processingNote = state.queue?.paused ? " A fila está pausada."
+          : !state.provider?.api_online ? " O OmniVoice está offline." : "";
+        toast(`Fala #${detail.event?.sequence ?? "—"} colocada na fila de dublagem.${processingNote}`);
+        await refreshQueue(false);
+        await loadLines(true);
+        await loadPlaybackLines();
+      } catch (error) {
+        generateButton.disabled = false;
+        toast(error.message, true);
+      }
+    });
+    generateButton.addEventListener("keydown", (event) => event.stopPropagation());
+    cell.append(generateButton);
     return cell;
   }
   function updateSelectionCount() {
@@ -1361,8 +1456,17 @@
     generateSelected.title = generatingCount
       ? `${generatingCount} fala(s) selecionada(s) estão sendo geradas; cada uma será desmarcada ao concluir.`
       : selectedCount ? "Gerar as falas marcadas" : "Marque uma ou mais falas para gerar";
+    $("#dubApproveSelected").disabled = selectedCount === 0;
     $("#dubGenerateCharacter").disabled = !currentStudioCharacter()?.character_id;
     $("#dubGenerateVideoCharacter").disabled = !currentStudioCharacter()?.character_id || !state.selectedSessionId;
+    const selectedSession = state.overview?.sessions?.find((item) => item.session_id === state.selectedSessionId);
+    const orderPending = (selectedSession?.production_requires_order && !selectedSession.story_ordered)
+      || state.lines.some((item) => item.session_id === state.selectedSessionId && item.production_order_required && item.narrative_order?.status !== "verified");
+    for (const id of ["#dubGenerateSelected", "#dubGenerateCharacter", "#dubGenerateVideoCharacter", "#dubGenerateBlock", "#dubGeneratePending"]) {
+      const button = $(id);
+      if (orderPending) { button.disabled = true; button.title = "Selecione um bloco de produção cronológica; este catálogo ainda não tem sequência validada."; }
+      else if (["#dubGenerateBlock", "#dubGeneratePending"].includes(id)) { button.disabled = !state.selectedSessionId; button.title = "Gerar seguindo a ordem das falas deste bloco"; }
+    }
   }
   function resetBatchSelection() {
     state.selectedOccurrenceIds.clear();
@@ -1535,9 +1639,9 @@
       numberCell.append(checkboxTarget);
       row.append(numberCell);
       const cells = [
-        item.occurrence_id.slice(-8).toUpperCase(), fmtSourceTime(item.source_start_time),
-        fmtSourceTime(item.source_end_time),
-        item.character_name, item.dub_text || item.source_text || "—", fmtDuration(item.target_duration_ms),
+        item.occurrence_id.slice(-8).toUpperCase(), item.catalog_only ? "—" : fmtSourceTime(item.source_start_time),
+        item.catalog_only ? "—" : fmtSourceTime(item.source_end_time),
+        item.character_name, item.dub_text || (item.catalog_only ? "Aguardando tradução" : item.source_text) || "—", fmtDuration(item.target_duration_ms),
       ];
       const lineColor = colorForLineItem(item);
       for (const [index, value] of cells.entries()) {
@@ -1567,9 +1671,9 @@
     const table = $(".dub-lines-table"), scroll = $(".dub-table-scroll");
     if (!table || !scroll) return;
     const headers = [...table.tHead.rows[0].cells];
-    const defaults = [72, 96, 112, 112, 150, 340, 78, 54, 175];
-    const minimums = [66, 68, 105, 105, 80, 150, 55, 46, 90];
-    const maximums = [120, 300, 220, 220, 360, 1000, 180, 76, 350];
+    const defaults = [72, 96, 112, 112, 150, 340, 78, 106, 175];
+    const minimums = [66, 68, 105, 105, 80, 150, 55, 98, 90];
+    const maximums = [120, 300, 220, 220, 360, 1000, 180, 180, 350];
     const storageKey = "dubsync.dub.lineColumns.v1";
     let saved = [];
     try { saved = JSON.parse(localStorage.getItem(storageKey) || "[]"); } catch { /* use the readable defaults */ }
@@ -1721,6 +1825,109 @@
     } catch (error) { toast(error.message, true); return false; }
   }
 
+  function mapPointLine(point, lines) {
+    const sameTime = (left, right) => left == null || right == null
+      ? left == null && right == null
+      : Math.abs(Number(left) - Number(right)) <= .001;
+    const matches = [...new Map(lines.filter((item) =>
+      String(item.event?.sequence) === String(point[0])
+      && sameTime(item.source_start_time, point[4])
+      && sameTime(item.source_end_time, point[5]))
+      .map((item) => [`${item.occurrence_id}:${item.session_id}`, item])).values()];
+    if (matches.length === 1) return matches[0];
+    const withText = matches.filter((item) => [item.dub_text, item.source_text,
+      ...(item.usedTexts || item.takes?.map((take) => take.text_used) || [])].includes(point[3]));
+    if (withText.length === 1) return withText[0];
+    const withCharacter = (withText.length ? withText : matches)
+      .filter((item) => item.character_name === point[2]);
+    return withCharacter.length === 1 ? withCharacter[0] : null;
+  }
+
+  async function resolveMapPoint(point, batchId) {
+    if (point[9] && point[10]) return { occurrence_id: String(point[9]), session_id: String(point[10]) };
+    // Older running servers omit the IDs. Resolve the click once from the project roster.
+    if (mapLineIndexBatchId !== String(batchId || "")) {
+      mapLineIndexBatchId = String(batchId || "");
+      mapLineIndexPromise = null;
+    }
+    if (!mapLineIndexPromise) {
+      mapLineIndexPromise = request("/lines?status=all").then((result) => {
+        const index = new Map();
+        for (const item of result.items || []) {
+          const key = String(item.event?.sequence);
+          if (!index.has(key)) index.set(key, []);
+          index.get(key).push({
+            occurrence_id: item.occurrence_id, session_id: item.session_id,
+            event: { sequence: item.event?.sequence },
+            source_start_time: item.source_start_time, source_end_time: item.source_end_time,
+            dub_text: item.dub_text, source_text: item.source_text,
+            character_name: item.character_name,
+            usedTexts: (item.takes || []).map((take) => take.text_used),
+          });
+        }
+        return index;
+      }).catch((error) => { mapLineIndexPromise = null; throw error; });
+    }
+    const index = await mapLineIndexPromise;
+    const match = mapPointLine(point, index.get(String(point[0])) || []);
+    if (!match) throw new Error(`Não foi possível identificar a ocorrência da fala #${point[0]}.`);
+    return match;
+  }
+
+  async function selectMapPoint(point, batchId = "") {
+    const revision = ++mapSelectionRevision;
+    try {
+      toast(`Localizando a fala #${point[0]} no roteiro…`);
+      const target = await resolveMapPoint(point, batchId);
+      if (revision !== mapSelectionRevision) return false;
+      for (let attempt = 0; state.loading && attempt < 600; attempt += 1) {
+        await new Promise((resolve) => setTimeout(resolve, 100));
+        if (revision !== mapSelectionRevision) return false;
+      }
+      if (state.loading) throw new Error("A Dublagem ainda está carregando. Tente novamente.");
+      const picker = $("#dubSessionFilter");
+      const sessionChanged = state.selectedSessionId !== target.session_id;
+      if (sessionChanged) {
+        if (![...picker.options].some((option) => option.value === target.session_id))
+          throw new Error("A sessão desta fala não está disponível no roteiro.");
+        $("#dubPreviewVideo")?.pause();
+        state.selectedSessionId = target.session_id;
+        picker.value = target.session_id;
+        state.timelineSelectedOccurrenceIds.clear();
+        resetBatchSelection();
+        $("#dubCharacterFilter").value = "";
+        $("#dubStatusFilter").value = "all";
+        $("#dubLineSearch").value = "";
+        await loadAll(false);
+      } else if (!state.lines.some((item) => item.occurrence_id === target.occurrence_id)) {
+        $("#dubPreviewVideo")?.pause();
+        $("#dubCharacterFilter").value = "";
+        $("#dubStatusFilter").value = "all";
+        $("#dubLineSearch").value = "";
+        await loadLines(false);
+      }
+      if (revision !== mapSelectionRevision) return false;
+      if (state.selectedSessionId !== target.session_id ||
+          !state.lines.some((item) => item.occurrence_id === target.occurrence_id))
+        throw new Error(`A fala #${point[0]} não apareceu no bloco selecionado.`);
+      const selected = await selectLine(target.occurrence_id);
+      if (!selected || revision !== mapSelectionRevision) return false;
+      setDubTimelineSelection([target.occurrence_id], target.occurrence_id);
+      const row = lineRowByOccurrence.get(target.occurrence_id);
+      const tableScroll = $(".dub-table-scroll");
+      if (row && tableScroll) {
+        tableScroll.scrollTop += row.getBoundingClientRect().top - tableScroll.getBoundingClientRect().top
+          - (tableScroll.clientHeight - row.clientHeight) / 2;
+      }
+      const studioBody = $("#dubStudioPanel .dub-studio-body");
+      if (studioBody) studioBody.scrollTop = 0;
+      return true;
+    } catch (error) {
+      if (revision === mapSelectionRevision) toast(error.message, true);
+      return false;
+    }
+  }
+
   function clearStudio() {
     if (lineDirty) void saveLine();
     clearTimeout(lineAutosaveTimer); lineAutosaveTimer = 0;
@@ -1790,17 +1997,17 @@
     lineDirty = false; lineEditRevision += 1;
     setLineSaveStatus("Salvo automaticamente", "saved");
     $("#dubSourceText").value = item.source_text || "";
-    $("#dubText").value = item.dub_text || item.source_text || "";
+    $("#dubText").value = item.dub_text || (item.catalog_only ? "" : item.source_text) || "";
     resetSingleTakeSpeed(item);
     $("#dubStudioCharacter").value = item.character_id || "";
     applyStudioCharacterColor(state.characters.find((entry) => entry.character_id === item.character_id));
     $("#dubEmotion").value = item.emotion || "normal";
     $("#dubIntensity").value = item.emotion_intensity ?? 0.7;
     setText("#dubIntensityValue", `${Math.round(Number($("#dubIntensity").value) * 100)}%`);
-    setText("#dubSelectedOccurrence", `#${item.event?.sequence ?? "—"} · ${fmtTime(item.source_start_time)}`);
+    setText("#dubSelectedOccurrence", `#${item.event?.sequence ?? "—"} · ${item.catalog_only ? "catálogo" : fmtTime(item.source_start_time)}`);
     const editorial = $("#dubSelectedEditorial"); editorial.textContent = labelStatus(item.editorial_status); editorial.className = `dub-status-pill ${item.editorial_status}`;
     const event = item.event || {};
-    setText("#dubSourceEvidence", `OCR: ${Math.round((Number(event.confidence) || 0) * 100)}% · ${event.segment_id === "manual" ? "anotação manual" : "captura Fase 1"} · ${fmtTime(item.source_start_time)}–${fmtTime(item.source_end_time)} · ${item.session_id.slice(0, 8)}`);
+    setText("#dubSourceEvidence", item.catalog_only ? "Texto extraído dos arquivos do jogo · tempo e personagem ainda não identificados" : `OCR: ${Math.round((Number(event.confidence) || 0) * 100)}% · ${event.segment_id === "manual" ? "anotação manual" : "captura Fase 1"} · ${fmtTime(item.source_start_time)}–${fmtTime(item.source_end_time)} · ${item.session_id.slice(0, 8)}`);
     const conflicts = item.conflict_occurrence_ids || [];
     const notice = $("#dubConflictNotice");
     notice.textContent = conflicts.length ? `Possível repetição temporal em ${conflicts.length} outra(s) ocorrência(s). Revise o vínculo; nada foi mesclado.` : "";
@@ -1884,7 +2091,9 @@
     const activeTake = item?.takes?.[0]?.status;
     const busy = ["queued", "generating", "generated", "publishing", "review"].includes(activeTake);
     const button = $("#dubGenerateTake");
-    button.disabled = Boolean(busy || !(item && profile?.ready && character?.name_verified && (editorialReady || $("#dubManualOverride").checked)));
+    const orderPending = item?.production_order_required && item.narrative_order?.status !== "verified";
+    button.disabled = Boolean(orderPending || busy || !(item && profile?.ready && character?.name_verified && (editorialReady || $("#dubManualOverride").checked)));
+    button.title = orderPending ? "Valide a posição desta fala na história antes de gerar." : "Gerar a fala selecionada";
     button.innerHTML = busy ? `<span class="dub-inline-spinner" aria-hidden="true"></span> ${activeTake === "queued" ? "Na fila" : ["generated", "publishing", "review"].includes(activeTake) ? "Sincronizando…" : "Gerando…"}` : "✦ Gerar take";
   }
 
@@ -2021,6 +2230,14 @@
   function renderDubDialogueTimeline() {
     const track = $("#dubDialogueTrack"), ticks = $("#dubDialogueTicks");
     if (!track || !ticks) return;
+    if ((state.overview?.sessions || []).some((item) => item.session_id === state.selectedSessionId && item.catalog_only)) {
+      ticks.replaceChildren(make("span", "", "Tempos de jogo ainda não identificados"));
+      track.querySelectorAll(".dub-dialogue-pin,.dub-timeline-selection-rect").forEach((node) => node.remove());
+      timelinePinByOccurrence.clear();
+      const cursor = $("#dubDialogueCursor"); if (cursor) cursor.hidden = true;
+      for (const selector of ["#dubTimelineMoveLeft", "#dubTimelineMoveRight"]) { const button = $(selector); if (button) button.disabled = true; }
+      return;
+    }
     const bounds = getDubTimelineBounds(), saved = dubTimelineViews[bounds.sessionId] || { start: bounds.start, span: bounds.span };
     const view = clampDubTimelineView(saved.start, saved.span, bounds);
     dubTimelineRange = view;
@@ -2081,6 +2298,32 @@
 
   function selectedDubTimelineItems() {
     return dubTimelineItems().filter((item) => state.timelineSelectedOccurrenceIds.has(item.occurrence_id));
+  }
+
+  // One shared player for auditioning voice references; clicking again stops it.
+  const referencePreview = { audio: null, profileId: "", button: null };
+  function stopReferencePreview() {
+    if (referencePreview.audio) { referencePreview.audio.pause(); referencePreview.audio = null; }
+    if (referencePreview.button) { referencePreview.button.textContent = "▶"; referencePreview.button.classList.remove("playing"); }
+    referencePreview.profileId = ""; referencePreview.button = null;
+  }
+  function referencePreviewButton(profileId, label) {
+    const button = make("button", "dub-voice-preview", "▶"); button.type = "button";
+    button.title = profileId ? `Ouvir a voz de referência de ${label}` : `${label} ainda não tem voz de referência`;
+    button.setAttribute("aria-label", button.title);
+    button.disabled = !profileId;
+    button.addEventListener("click", (event) => {
+      event.stopPropagation();
+      if (referencePreview.profileId === profileId) { stopReferencePreview(); return; }
+      stopReferencePreview();
+      const params = new URLSearchParams({ project_id: window.DUBSYNC_PROJECT_ID || "", t: String(Date.now()) });
+      const audio = new Audio(`/api/dubbing/voice-profiles/${encodeURIComponent(profileId)}/reference-audio?${params}`);
+      Object.assign(referencePreview, { audio, profileId, button });
+      button.textContent = "■"; button.classList.add("playing");
+      audio.addEventListener("ended", () => { if (referencePreview.audio === audio) stopReferencePreview(); });
+      audio.play().catch(() => { if (referencePreview.audio === audio) stopReferencePreview(); toast("Não foi possível tocar a voz de referência deste perfil.", true); });
+    });
+    return button;
   }
 
   function takeAudioUrl(takeId) {
@@ -2295,6 +2538,17 @@
           await preview.play();
         } catch (error) { toast(`Não foi possível reproduzir o take: ${error.message}`, true); }
       }); actions.append(listen);
+      if (take.audio_master_path && ["review", "generated", "publish_error", "rejected", "approved"].includes(take.status)) {
+        const approveTake = make("button", "button confirm", take.status === "approved" ? "✓ Aprovado" : "✓ Aprovar take"); approveTake.type = "button";
+        approveTake.disabled = take.status === "approved";
+        approveTake.title = "Aprova este áudio para ser levado ao jogo na Integração.";
+        approveTake.addEventListener("click", () => void reviewTake(take.take_id, "approve"));
+        const rejectTake = make("button", "button quiet", "✕ Rejeitar"); rejectTake.type = "button";
+        rejectTake.disabled = take.status === "rejected";
+        rejectTake.title = "Rejeita este áudio; o histórico é preservado e você pode gerar de novo.";
+        rejectTake.addEventListener("click", () => void reviewTake(take.take_id, "reject"));
+        actions.append(approveTake, rejectTake);
+      }
       row.append(actions); list.append(row);
     }
     const chosen = current;
@@ -2459,7 +2713,7 @@
       const fresh = await request(`/lines?session_id=${encodeURIComponent(state.selectedSessionId)}&status=all`);
       const candidates = (fresh.items || []).filter((item) => visibleSelected.has(item.occurrence_id))
         .map((item) => ({ item, take: item.takes[0] }))
-        .filter(({ take }) => take?.status === "review" && take.audio_master_path);
+        .filter(({ take }) => ["review", "generated", "publish_error", "rejected"].includes(take?.status) && take.audio_master_path);
       if (!candidates.length) { toast("Nenhuma fala marcada tem um take recente aguardando revisão.", true); return; }
       if (!confirm(`Aprovar ${candidates.length} take(s) das falas marcadas? Confirme que ouviu cada áudio e que o texto, a voz e a qualidade estão corretos.`)) return;
       let approved = 0;
@@ -2495,13 +2749,14 @@
       const badge = $("#dubModelBadge");
       const online = provider.api_online && provider.model_loaded;
       badge.textContent = provider.model_loaded ? `● OmniVoice · ${provider.device || "local"}` : provider.api_online ? "◷ OmniVoice · carregando modelo" : provider.build_running ? "◷ OmniVoice · iniciando" : "○ OmniVoice · offline";
-      badge.className = `dub-status-pill ${online ? "ready" : "waiting"}`;
+      badge.className = `dub-status-pill dub-model-monitor-trigger ${online ? "ready" : "waiting"}`;
+      badge.title = provider.message || provider.error || "Clique para ver estado, CPU, RAM, processos e dados do container OmniVoice.";
+      badge.setAttribute("aria-label", badge.title);
       const button = $("#dubProviderButton");
       button.hidden = Boolean(provider.api_online || provider.build_running);
       button.disabled = !provider.docker_available;
       button.textContent = provider.docker_available ? "Iniciar OmniVoice" : "Docker indisponível";
       button.title = provider.message || provider.error || "Inicia o serviço local e prepara o modelo.";
-      if (provider.model_loaded) setText("#dubQueueState", "Pronto para gerar");
       return provider;
     } catch (error) { setText("#dubModelBadge", error.message); return null; }
   }
@@ -2510,14 +2765,25 @@
     if (!state.selectedSessionId) return;
     try {
       const previousActive = Number(state.queue?.counts?.queued || 0) + Number(state.queue?.counts?.generating || 0);
-      const queueParams = new URLSearchParams();
-      if (state.selectionBatchId) queueParams.set("batch_id", state.selectionBatchId);
-      else if (state.videoBatchId) queueParams.set("batch_id", state.videoBatchId);
-      else queueParams.set("session_id", state.selectedSessionId);
-      state.queue = await request(`/queue?${queueParams}`);
-      const selectionProgressChanged = applySelectionBatchProgress(state.queue);
-      renderQueue(state.queue);
-      const currentActive = Number(state.queue?.counts?.queued || 0) + Number(state.queue?.counts?.generating || 0);
+      const sessionQueue = await request(`/queue?session_id=${encodeURIComponent(state.selectedSessionId)}`);
+      let displayQueue = sessionQueue;
+      if (state.videoBatchId) {
+        const videoQueue = await request(`/queue?batch_id=${encodeURIComponent(state.videoBatchId)}`);
+        const videoActive = Number(videoQueue?.counts?.queued || 0) + Number(videoQueue?.counts?.generating || 0);
+        const sessionActive = Number(sessionQueue?.counts?.queued || 0) + Number(sessionQueue?.counts?.generating || 0);
+        if (videoActive || !sessionActive) displayQueue = videoQueue;
+        else state.videoBatchId = "";
+      }
+      let selectionProgressChanged = false;
+      if (state.selectionBatchId) {
+        const selectionQueue = sessionQueue?.batch?.batch_id === state.selectionBatchId
+          ? sessionQueue
+          : await request(`/queue?session_id=${encodeURIComponent(state.selectedSessionId)}&batch_id=${encodeURIComponent(state.selectionBatchId)}`);
+        selectionProgressChanged = applySelectionBatchProgress(selectionQueue);
+      }
+      state.queue = displayQueue;
+      renderQueue(displayQueue);
+      const currentActive = Number(displayQueue?.counts?.queued || 0) + Number(displayQueue?.counts?.generating || 0);
       if (reloadLines || selectionProgressChanged || (previousActive > 0 && currentActive === 0)) {
         await loadLines(true);
         await loadPlaybackLines();
@@ -2526,20 +2792,89 @@
     } catch (error) { console.warn("Fila de dublagem:", error); }
   }
 
+  function formatQueueEta(seconds) {
+    if (!Number.isFinite(seconds) || seconds < 0) return "calculando…";
+    const minutes = Math.ceil(seconds / 60);
+    const days = Math.floor(minutes / 1440);
+    const hours = Math.floor((minutes % 1440) / 60);
+    const remainder = minutes % 60;
+    if (days && hours) return `~${days} d ${hours} h ${remainder} min`;
+    if (days) return remainder ? `~${days} d ${remainder} min` : `~${days} d`;
+    if (hours) return remainder ? `~${hours} h ${remainder} min` : `~${hours} h`;
+    if (minutes) return `~${minutes} min`;
+    return `~${Math.ceil(seconds)} s`;
+  }
+
+  function batchEta(queue, batch) {
+    if (!batch) return "Estimativa: —";
+    if (queue.paused) return "Fila pausada · estimativa congelada";
+    const total = Math.max(0, Number(batch.total) || 0);
+    const completed = Math.max(0, Number(batch.completed) || 0);
+    if (!total || completed >= total) return total ? "Lote concluído" : "Estimativa: —";
+    if (!completed) return "Estimativa: calculando a média…";
+    const queuedAt = (queue.items || [])
+      .filter((item) => item.batch_id === batch.batch_id && item.queued_at)
+      .map((item) => {
+        const value = String(item.queued_at).trim();
+        const iso = value.includes("T") ? value : value.replace(" ", "T");
+        return Date.parse(/[zZ]|[+-]\d{2}:?\d{2}$/.test(iso) ? iso : `${iso}Z`);
+      })
+      .filter(Number.isFinite);
+    if (!queuedAt.length) return "Estimativa: calculando a média…";
+    const startedAt = Math.min(...queuedAt);
+    const elapsedSeconds = Math.max(0, (Date.now() - startedAt) / 1000);
+    if (!elapsedSeconds) return "Estimativa: calculando a média…";
+    const remaining = Math.max(0, total - completed);
+    const eta = formatQueueEta((elapsedSeconds / completed) * remaining);
+    const unresolved = (Number(batch.errors) || 0) + (Number(batch.cancelled) || 0);
+    return `Restante estimado: ${eta}${unresolved ? ` · ${unresolved} para repetir` : ""}`;
+  }
+
   function renderQueue(queue) {
     const counts = queue.counts || {}, total = Object.values(counts).reduce((a, b) => a + Number(b || 0), 0);
     const batch = queue.batch;
-    const progress = batch ? Math.min(100, Number(batch.percent) || 0) : 0;
+    const batchTotal = Math.max(0, Number(batch?.total) || 0);
+    const batchCompleted = Math.max(0, Number(batch?.completed) || 0);
+    const progress = batchTotal ? Math.min(100, batchCompleted * 100 / batchTotal) : 0;
     $("#dubBatchProgress").style.width = `${progress}%`;
+    $(".dub-progress").setAttribute("aria-valuenow", progress.toFixed(1));
+    $(".dub-progress").setAttribute("aria-valuetext", batch
+      ? `${batchCompleted} de ${batchTotal} falas geradas (${progress.toLocaleString("pt-BR", { minimumFractionDigits: 1, maximumFractionDigits: 1 })}%)`
+      : "Nenhum lote recente");
     const publication = batch?.publication || {};
+    const progressLabel = `${batchCompleted.toLocaleString("pt-BR")} / ${batchTotal.toLocaleString("pt-BR")} falas · ${progress.toLocaleString("pt-BR", { minimumFractionDigits: 1, maximumFractionDigits: 1 })}%`;
     setText("#dubQueuePercent", batch
-      ? `${batch.finished} / ${batch.total} geradas · ${progress}% · no jogo ${publication.ready || 0} · sincronizando ${publication.pending || 0} · falhas ao enviar ${publication.errors || 0} · gerando ${batch.generating} · aguardando ${batch.queued} · erros de geração ${batch.errors} · canceladas ${batch.cancelled}`
+      ? progressLabel
       : total ? `Geração individual · ${counts.generating || 0} em geração · ${counts.queued || 0} aguardando · ${counts.error || 0} erros`
         : "Nenhum lote recente");
+    $("#dubQueuePercent").title = batch
+      ? `Prontas no jogo: ${publication.ready || 0}; sincronizando: ${publication.pending || 0}; falhas de envio: ${publication.errors || 0}; erros de geração: ${batch.errors || 0}; canceladas: ${batch.cancelled || 0}.`
+      : "";
+    setText("#dubQueueEta", batchEta(queue, batch));
+    $("#dubQueueEta").title = "Estimativa baseada no tempo médio por fala desde a primeira tarefa do lote; pode variar conforme o tamanho do texto e a sincronização com o jogo.";
     setText("#dubBatchGenerated", batch ? batch.completed : Number($("#dubStatGenerated").textContent) || 0);
-    setText("#dubBatchErrors", batch ? batch.errors : counts.error || 0);
+    setText("#dubBatchErrors", counts.error || batch?.errors || 0);
     setText("#dubBatchQueued", batch ? batch.queued : counts.queued || 0);
     setText("#dubBatchReview", batch ? batch.generating : counts.generating || 0);
+    const queuedOccurrences = batch?.occurrences || [];
+    const currentOccurrence = queuedOccurrences.find((item) => item.status === "generating" || item.take_status === "generating")
+      || (queue.items || []).find((item) => item.status === "generating" || item.take_status === "generating");
+    const currentId = currentOccurrence?.occurrence_id || "";
+    const currentLine = currentId
+      ? [...state.lines, ...state.playbackLines].find((item) => item.occurrence_id === currentId)
+      : [...state.lines, ...state.playbackLines].find((item) => item.takes?.[0]?.status === "generating");
+    const currentText = currentOccurrence?.text || currentLine?.dub_text || currentLine?.source_text || "";
+    const currentCharacter = currentLine?.character_name
+      || state.characters.find((item) => item.character_id === currentOccurrence?.character_id)?.display_name
+      || "Personagem não identificado";
+    const currentPanel = $("#dubCurrentJob");
+    currentPanel.hidden = !counts.generating;
+    if (counts.generating) {
+      setText("#dubCurrentJobState", `${counts.generating > 1 ? `${counts.generating} falas` : "Gerando agora"} · ${batch?.completed || 0}/${batch?.total || "—"} concluídas`);
+      setText("#dubCurrentJobSpeaker", currentCharacter);
+      setText("#dubCurrentJobText", currentText || "Identificando a fala em processamento…");
+      $("#dubCurrentJobText").title = currentText || "";
+    }
     const statePill = $("#dubQueueState");
     const publishing = Number(publication.pending || 0) > 0;
     const publicationErrors = Number(publication.errors || 0) > 0;
@@ -2547,8 +2882,8 @@
     statePill.className = `dub-status-pill ${queue.paused ? "waiting" : counts.generating ? "generating" : counts.error || publicationErrors ? "failed" : publishing ? "publishing" : counts.queued ? "queued" : "waiting"}`;
     $("#dubPauseQueue").textContent = queue.paused ? "▶ Retomar fila" : "Ⅱ Pausar fila";
     const list = $("#dubQueueList"); list.replaceChildren();
-    const items = queue.items || [];
-    if (!items.length) { list.append(make("small", "dub-empty-mini", "Fila sem jobs ativos ou com erro.")); return; }
+    const items = (queue.items || []).filter((job) => job.status !== "generating");
+    if (!items.length) { list.append(make("small", "dub-empty-mini", "Nenhuma outra fala visível na fila.")); return; }
     for (const job of items.slice(0, 5)) {
       const row = make("div", "dub-queue-item");
       row.append(make("span", `dub-queue-dot ${job.status}`, "●"));
@@ -2587,8 +2922,8 @@
 
   function renderCharacters() {
     const list = $("#dubCharacterList"), query = $("#dubCharacterSearch").value.trim().toLocaleLowerCase(); list.replaceChildren();
-    const characters = state.characters.filter((character) => character.active && character.roi_id && (!query || `${character.display_name} ${character.name} ${(character.aliases_json || []).join(" ")}`.toLocaleLowerCase().includes(query)));
-    if (!characters.length) list.append(make("div", "dub-empty-mini", query ? "Nenhum personagem encontrado." : "Nenhum personagem ativo cadastrado na ROI da Captura."));
+    const characters = state.characters.filter((character) => character.active && (character.roi_id || character.catalog_character) && (!query || `${character.display_name} ${character.name} ${(character.aliases_json || []).join(" ")}`.toLocaleLowerCase().includes(query)));
+    if (!characters.length) list.append(make("div", "dub-empty-mini", query ? "Nenhum personagem encontrado." : "Nenhum personagem ativo cadastrado no projeto."));
     for (const character of characters) {
       const row = make("div", `dub-character-card${character.character_id === state.selectedCharacterId ? " selected" : ""}`);
       row.dataset.characterId = character.character_id;
@@ -2629,15 +2964,88 @@
           toast(reused.length ? `Perfil associado. A mesma voz já está em uso por ${reused.join(", ")}.` : "Perfil vocal associado e salvo instantaneamente.");
         } catch (error) { toast(error.message, true); assign.disabled = false; }
       });
+      const previewProfile = (character.voice_profiles || []).find((item) => item.voice_profile_id === character.default_voice_profile_id && item.reference)
+        || (character.voice_profiles || []).find((item) => item.reference);
+      const preview = referencePreviewButton(previewProfile?.voice_profile_id || "", character.display_name || character.name);
       const details = make("button", "dub-character-config", "⋯"); details.type = "button";
       details.title = `Ações para ${character.display_name || character.name}`;
       details.setAttribute("aria-label", details.title);
       details.addEventListener("click", (event) => { event.stopPropagation(); openCharacterActions(character); });
-      row.append(main, assign, details);
+      const remove = make("button", "dub-character-delete"); remove.type = "button";
+      remove.innerHTML = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h16M9 7V4h6v3m3 0-.8 13H6.8L6 7m4 3v7m4-7v7"/></svg>';
+      remove.title = `Remover ${character.display_name || character.name} da lista ativa`;
+      remove.setAttribute("aria-label", remove.title);
+      remove.addEventListener("click", (event) => {
+        event.preventDefault(); event.stopPropagation();
+        void removeCharacterFromDubbing(character, remove);
+      });
+      row.append(main, preview, assign, details, remove);
       row.addEventListener("click", () => { state.selectedCharacterId = character.character_id; renderCharacters(); renderCharacterDetail(character); });
       list.append(row);
     }
     if (!selectedCharacter() && characters.length) { state.selectedCharacterId = characters[0].character_id; renderCharacterDetail(characters[0]); }
+  }
+
+  function characterUsageLocations(usage) {
+    return (usage?.videos || []).flatMap((video) => (video.blocks || [])
+      .filter((block) => Number(block.linked_captions) > 0)
+      .map((block) => `${video.title || "Vídeo"} · bloco ${block.block_index}: ${block.linked_captions} fala(s)`));
+  }
+
+  async function removeCharacterFromDubbing(character, button) {
+    if (!character?.legacy_character_profile_id || !character.roi_id) {
+      toast("Não encontrei o cadastro original da ROI deste personagem.", true);
+      return;
+    }
+    if (!confirmDiscardProfileDraft()) return;
+    const name = character.display_name || character.name || "Personagem";
+    if (!window.confirm(`Remover “${name}” da lista ativa deste projeto?\n\nO cadastro histórico, as falas, os takes e os arquivos serão preservados. Se houver falas vinculadas, a remoção será bloqueada.`)) return;
+    button.disabled = true;
+    try {
+      const usage = await requestCapture(`/api/roi-characters/${encodeURIComponent(character.legacy_character_profile_id)}/usage`);
+      if (Number(usage.linked_captions) > 0) {
+        const locations = characterUsageLocations(usage);
+        const detail = locations.length ? `\n\n${locations.join("\n")}` : "";
+        window.alert(`Não é possível remover ${name}: há ${usage.linked_captions} fala(s) vinculada(s) a este personagem.${detail}\n\nReatribua ou remova essas falas na Captura antes de tentar novamente.`);
+        return;
+      }
+
+      const roster = await requestCapture(`/api/roi-characters?roi_id=${encodeURIComponent(character.roi_id)}`);
+      const remaining = (roster.characters || []).filter((item) => item.character_id !== character.legacy_character_profile_id);
+      if (remaining.length === (roster.characters || []).length) {
+        throw new Error("O personagem já não está ativo nesta ROI. Atualize a lista e tente novamente.");
+      }
+      await requestCapture(`/api/roi-characters/${encodeURIComponent(character.roi_id)}`, {
+        method: "PUT", body: JSON.stringify({ characters: remaining }),
+      });
+
+      state.characters = state.characters.filter((item) => item.character_id !== character.character_id);
+      if (state.selectedCharacterId === character.character_id) state.selectedCharacterId = "";
+      renderCharacters();
+      renderCharacterFilters();
+      if (!state.characters.some((item) => item.active && item.roi_id)) {
+        state.selectedCharacterId = "";
+        $("#dubCharacterDetail").replaceChildren();
+      }
+      await loadLines(true);
+      await loadPlaybackLines();
+      await refreshDubbingBlockPlan(true);
+      updateGenerateEnabled();
+      toast(`${name} foi removido da lista ativa. O histórico e os arquivos foram preservados.`);
+    } catch (error) {
+      try {
+        const usage = await requestCapture(`/api/roi-characters/${encodeURIComponent(character.legacy_character_profile_id)}/usage`);
+        if (Number(usage.linked_captions) > 0) {
+          const locations = characterUsageLocations(usage);
+          const detail = locations.length ? `\n\n${locations.join("\n")}` : "";
+          window.alert(`Não é possível remover ${name}: há ${usage.linked_captions} fala(s) vinculada(s) a este personagem.${detail}\n\nReatribua ou remova essas falas na Captura antes de tentar novamente.`);
+          return;
+        }
+      } catch { /* Keep the original API error when usage could not be rechecked. */ }
+      toast(error.message, true);
+    } finally {
+      button.disabled = false;
+    }
   }
 
   function renderCharacterDetail(character) {
@@ -2647,10 +3055,15 @@
     const characterName = make("b", "", character.display_name || character.name);
     if (/^#[0-9a-f]{6}$/i.test(String(character.color || ""))) characterName.style.color = character.color;
     identity.append(characterName); header.append(identity);
-    const edit = make("button", "text-action", "Gerenciar na ROI"); edit.type = "button";
-    edit.title = "Abrir o cadastro original deste personagem na tela Captura.";
-    edit.addEventListener("click", () => { void openCharacterRoi(character); }); header.append(edit); box.append(header);
-    box.append(make("small", "dub-roi-source-note", "Cadastro, nome, alias, cor e remoção são controlados na ROI da tela Captura."));
+    if (character.catalog_character) {
+      box.append(header);
+      box.append(make("small", "dub-roi-source-note", character.notes || "Personagem identificado nos arquivos do jogo; a voz de referência vem do áudio original."));
+    } else {
+      const edit = make("button", "text-action", "Gerenciar na ROI"); edit.type = "button";
+      edit.title = "Abrir o cadastro original deste personagem na tela Captura.";
+      edit.addEventListener("click", () => { void openCharacterRoi(character); }); header.append(edit); box.append(header);
+      box.append(make("small", "dub-roi-source-note", "Cadastro, nome, alias, cor e remoção são controlados na ROI da tela Captura."));
+    }
     if (!character.name_verified) box.append(make("p", "dub-verify-note", "Nome importado da Fase 1. Confira antes de associar uma voz."));
     const profiles = character.voice_profiles || [];
     if (character.sample_audio_available ?? character.sample_mp3_available) {
@@ -2664,7 +3077,8 @@
       const detail = make("span", "dub-profile-row-info"); detail.append(make("b", "", profile.name));
       detail.append(make("small", "", `${profile.voice_mode === "clone" ? "clonagem" : "voz desenhada"} · ${profile.reference ? `${fmtDuration(profile.reference.duration_ms)} · ${labelStatus(profile.reference.quality_status)}` : "sem referência"}`));
       const editProfile = make("button", "button quiet", "Editar"); editProfile.type = "button"; editProfile.addEventListener("click", () => { if (!confirmDiscardProfileDraft()) return; renderProfileOptions(profile.voice_profile_id); renderProfileEditor(findProfile(profile.voice_profile_id), character); $("#dubProfileName").focus(); });
-      row.append(detail, editProfile); box.append(row);
+      const listen = referencePreviewButton(profile.reference ? profile.voice_profile_id : "", profile.name);
+      row.append(detail, listen, editProfile); box.append(row);
     }
     const add = make("button", "button quiet", "+ Novo perfil OmniVoice"); add.type = "button"; add.addEventListener("click", () => startNewVoiceProfile(character)); box.append(add);
   }
@@ -3403,6 +3817,7 @@
   }
 
   function bind() {
+    $("#dubBootRetry").addEventListener("click", () => void loadAll(false));
     const roiAudioPlayer = $("#dubRoiAudioPlayer");
     roiAudioPlayer.addEventListener("error", () => {
       const audioKey = roiAudioPlayer.dataset.audioKey;
@@ -3596,6 +4011,7 @@
       renderLines();
     });
     $("#dubGenerateSelected").addEventListener("click", () => void startBatch("selected"));
+    $("#dubApproveSelected").addEventListener("click", () => void approveSelectedTakes());
     $("#dubGenerateCharacter").addEventListener("click", () => void startBatch("character"));
     $("#dubGenerateVideoCharacter").addEventListener("click", () => void startBatch("video_character"));
     $("#dubGenerateBlock").addEventListener("click", () => void startBatch("block"));
@@ -3658,6 +4074,7 @@
     // Refresh the canonical ROI roster whenever the user enters Dubbing.
     if (context?.sessionId) prepareNavigation(context);
     if (pendingSharedNavigation?.sessionId) state.selectedSessionId = pendingSharedNavigation.sessionId;
+    if (!state.loaded) showBoot("Carregando o roteiro e o estado da produção…");
     void loadAll(state.loaded);
     clearTimeout(state.poll);
     const generation = ++dubbingPollGeneration;
@@ -3683,5 +4100,5 @@
       renderLines();
     }
   });
-  window.DubSyncDubbing = { open, prepareNavigation, getNavigationState, generate, handleTimelineShortcut: handleDubTimelineShortcut, refreshTimelineData: () => loadAll(true) };
+  window.DubSyncDubbing = { open, prepareNavigation, getNavigationState, generate, selectMapPoint, handleTimelineShortcut: handleDubTimelineShortcut, refreshTimelineData: () => loadAll(true) };
 })();

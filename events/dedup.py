@@ -16,3 +16,14 @@ def equivalent_observation(text_a: str, text_b: str, box_a: tuple[int, ...], box
     bx, by, bw, bh = box_b
     same_place = abs(ax - bx) <= max(28, aw * 0.12) and abs(ay - by) <= max(18, ah * 0.2)
     return same_place and ((hash_a == hash_b) or similarity >= 97)
+
+
+def same_live_subtitle(text_a: str, text_b: str, hash_a: str | None,
+                       hash_b: str | None) -> bool:
+    """Recognize a repeated reading, independent of OCR delay or source clock gap."""
+    first = normalize_text(text_a or "")
+    second = normalize_text(text_b or "")
+    if not first or not second:
+        return False
+    return first == second or (len(first) >= 8 and len(second) >= 8 and
+                               ratio(first, second) >= 95 and bool(hash_a) and hash_a == hash_b)

@@ -6,7 +6,7 @@
   const storageKey = "dubsync.dub.docks.v4";
   const legacyStorageKeys = ["dubsync.dub.docks.v3", "dubsync.dub.docks.v2", "dubsync.dub.docks.v1"];
   const panelIds = [
-    "dubVideoOverview", "dubCharactersPanel", "dubLinesPanel", "dubTimelinePanel",
+    "dubStatusMap", "dubVideoOverview", "dubCharactersPanel", "dubLinesPanel", "dubTimelinePanel",
     "dubSyncPanel", "dubStudioPanel", "dubProductionPanel",
   ];
   const panels = new Map(panelIds.map((id) => [id, document.getElementById(id)]));
@@ -68,6 +68,7 @@
   }
 
   function defaultLayout() {
+    const statusMap = makeGroupNode(["dubStatusMap"]);
     const overview = makeGroupNode(["dubVideoOverview"]);
     const characters = makeGroupNode(["dubCharactersPanel"]);
     const lines = makeGroupNode(["dubLinesPanel"]);
@@ -80,7 +81,7 @@
     const top = makeSplit("x", characters, middle, .21);
     const bottom = makeSplit("x", videoTimeline, syncedPreview, .62);
     const workspace = makeSplit("y", top, bottom, .64);
-    return makeSplit("y", overview, workspace, .16);
+    return makeSplit("y", statusMap, makeSplit("y", overview, workspace, .21), .24);
   }
 
   function collectPanelIds(node, result = []) {
@@ -512,7 +513,11 @@
         const overview = makeGroupNode(["dubVideoOverview"]);
         tree = tree ? makeSplit("y", overview, tree, .19) : overview;
       }
-      const otherMissing = missing.filter((id) => id !== "dubVideoOverview");
+      if (missing.includes("dubStatusMap")) {
+        const statusMap = makeGroupNode(["dubStatusMap"]);
+        tree = tree ? makeSplit("y", statusMap, tree, .24) : statusMap;
+      }
+      const otherMissing = missing.filter((id) => id !== "dubVideoOverview" && id !== "dubStatusMap");
       if (otherMissing.length) {
         const missingNode = joinGroups(otherMissing.map((id) => ({ panels: [id], active: id, weight: 1 })), "x");
         tree = tree ? makeSplit("x", tree, missingNode, .8) : missingNode;

@@ -6,6 +6,7 @@ import statistics
 import urllib.error
 import urllib.request
 from pathlib import Path
+from typing import Callable
 
 import cv2
 import numpy as np
@@ -13,6 +14,7 @@ from rapidfuzz.fuzz import ratio
 
 from ..detector.visual import Region
 from ..app.settings import sanitize_settings
+from ..events.normalize import normalize_text
 from .text_cleanup import strip_trailing_hud_artifacts
 from .engine import OcrEngine
 
@@ -49,7 +51,16 @@ def test_connection(key: str, model: str | None = None) -> dict:
             "selected_model_available": bool(model and model in model_ids)}
 
 
-def _frames(path: Path, start: float, duration: int, sample_count: int) -> list[dict]:
+ProgressCallback = Callable[[int, str], None]
+
+
+def _report_progress(callback: ProgressCallback | None, percent: int, stage: str) -> None:
+    if callback:
+        callback(max(0, min(100, int(percent))), stage)
+
+
+def _frames(path: Path, start: float, duration: int, sample_count: int,
+            progress: ProgressCallback | None = None) -> list[dict]:
     capture = cv2.VideoCapture(str(path))
     if not capture.isOpened():
         raise ValueError("O DubSync não conseguiu abrir o vídeo para a amostragem visual.")
@@ -61,12 +72,15 @@ def _frames(path: Path, start: float, duration: int, sample_count: int) -> list[
         usable_duration = min(float(duration), max(0.0, source_duration - start)) if source_duration else float(duration)
         if usable_duration <= 0:
             raise ValueError("O ponto de amostragem fica depois do fim do vídeo.")
+        _report_progress(progress, 4, "Abrindo o vídeo e preparando os pontos de amostragem…")
         for index in range(sample_count):
             offset = usable_duration * index / max(1, sample_count - 1)
             source_time = start + offset
             capture.set(cv2.CAP_PROP_POS_MSEC, source_time * 1000)
             ok, image = capture.read()
             if not ok or image is None or image.size == 0:
+                _report_progress(progress, 5 + round(30 * (index + 1) / sample_count),
+                                 f"Lendo frame {index + 1} de {sample_count}…")
                 continue
             height, width = image.shape[:2]
             scale = min(1.0, 1280 / max(width, height))
@@ -75,6 +89,8 @@ def _frames(path: Path, start: float, duration: int, sample_count: int) -> list[
                                    interpolation=cv2.INTER_AREA)
             result.append({"id": index + 1, "source_time": round(source_time, 3),
                            "image": image, "source_width": width, "source_height": height})
+            _report_progress(progress, 5 + round(30 * (index + 1) / sample_count),
+                             f"Amostrando frame {index + 1} de {sample_count}…")
     finally:
         capture.release()
     if len(result) < 3:
@@ -108,7 +124,8 @@ def _parse_json(text: str) -> dict:
     return json.loads(text)
 
 
-def _ask_vision(key: str, model: str, frames: list[dict], regions: list[dict], settings: dict) -> dict:
+def _ask_vision(key: str, model: str, frames: list[dict], regions: list[dict], settings: dict,
+                language: str = "", progress: ProgressCallback | None = None) -> dict:
     width = frames[0]["source_width"]
     height = frames[0]["source_height"]
     prompt = (
@@ -117,13 +134,14 @@ def _ask_vision(key: str, model: str, frames: list[dict], regions: list[dict], s
         "HUD, menus, créditos e textos decorativos. Não invente texto. Para cada quadro, "
         "marque has_dialogue e devolva o texto e, se possível, uma caixa normalizada "
         "[x,y,width,height] entre 0 e 1 ao redor das falas do jogo. Sugira ajustes modestos "
-        "para o OCR local e a detecção. Considere a configuração atual informada. "
+        "para o OCR local e a detecção. Considere o idioma da sessão e as configurações atuais. "
         "Retorne somente JSON neste formato: {\"samples\":[{\"id\":1,\"has_dialogue\":false,"
         "\"text\":\"\",\"roi\":[0.1,0.7,0.8,0.2]}],\"recommendation\":{"
         "\"contrast\":1.15,\"brightness\":0,\"clahe\":true,\"threshold\":\"otsu\","
         "\"threshold_value\":180,\"morphology\":1,\"smart_upscale\":true,"
         "\"smart_sharpen\":false,\"min_confidence\":0.3,\"analysis_fps\":8,"
         "\"change_threshold\":2.4,\"stable_observations\":3},\"notes\":\"\"}. "
+        f"Idioma esperado dos diálogos: {language or 'não informado'}. "
         f"Tamanho original dos quadros: {width}x{height}. ROIs atuais: "
         f"{json.dumps(regions, ensure_ascii=False)}. Configuração atual: "
         f"{json.dumps(settings, ensure_ascii=False)}. Os quadros enviados foram reduzidos "
@@ -137,17 +155,22 @@ def _ask_vision(key: str, model: str, frames: list[dict], regions: list[dict], s
             "a pontuação legítima e nunca remova palavras do meio da fala."
         )
     content = [{"type": "input_text", "text": prompt}]
-    for frame in frames:
+    for index, frame in enumerate(frames):
         content.append({"type": "input_text", "text":
                         f"Amostra {frame['id']} no tempo {frame['source_time']:.3f}s"})
         content.append({"type": "input_image", "image_url": _data_url(frame["image"]),
                         "detail": "high"})
+        _report_progress(progress, 36 + round(8 * (index + 1) / len(frames)),
+                         f"Preparando imagem {index + 1} de {len(frames)} para a OpenAI…")
+    _report_progress(progress, 48, f"Enviando {len(frames)} imagens e as configurações atuais ao modelo {model}…")
+    _report_progress(progress, 52, "A IA está lendo as legendas e calculando as recomendações…")
     response = _request_json(RESPONSES_URL, key, {
         "model": model,
         "input": [{"role": "user", "content": content}],
         "max_output_tokens": 2400,
         "store": False,
     }, timeout=150)
+    _report_progress(progress, 68, "Resposta recebida; conferindo textos, regiões e recomendações…")
     return _parse_json(_response_text(response))
 
 
@@ -204,41 +227,94 @@ def _settings_recommendation(analysis: dict, current: dict) -> dict:
 
 
 def _similarity_score(engine: OcrEngine, frames: list[dict], references: dict[int, str],
-                      region: dict, settings: dict) -> float | None:
+                      region: dict, settings: dict, progress: ProgressCallback | None = None,
+                      progress_range: tuple[int, int] = (72, 86),
+                      progress_label: str = "Comparando OCR") -> float | None:
     pairs = [(frame, references.get(frame["id"], "").strip()) for frame in frames]
     pairs = [(frame, text) for frame, text in pairs if text]
     if not pairs:
         return None
     engine.settings = settings
     scores = []
-    for frame, reference in pairs:
+    for index, (frame, reference) in enumerate(pairs):
         x0, y0, x1, y1 = Region.from_dict(region).bounds(frame["image"])
         lines = engine.recognize(frame["image"][y0:y1, x0:x1])
         found = " ".join(line.text for line in lines)
         if settings.get("ocr", {}).get("strip_trailing_hud_artifacts", False):
             found = strip_trailing_hud_artifacts(found)
         scores.append(ratio(reference.casefold(), found.casefold()) / 100)
+        start, end = progress_range
+        percent = start + round((end - start) * (index + 1) / len(pairs))
+        _report_progress(progress, percent,
+                         f"{progress_label}: quadro {index + 1} de {len(pairs)}…")
     return round(statistics.fmean(scores) * 100, 1) if scores else None
+
+
+def _reviewed_accuracy(analysis: dict, frames: list[dict], reviewed_events: list[dict]) -> dict:
+    """Compare vision output only against accepted/corrected captions at matching times."""
+    references = [event for event in reviewed_events
+                  if isinstance(event, dict)
+                  and event.get("review_status") in {"accepted", "corrected"}
+                  and normalize_text(str(event.get("corrected_text")
+                                         or event.get("processed_text")
+                                         or event.get("original_text") or ""))
+                  and isinstance(event.get("start_time"), (int, float))
+                  and isinstance(event.get("end_time"), (int, float))]
+    if not references:
+        return {"exact_percent": None, "similarity_percent": None, "correct": 0, "total": 0}
+
+    samples = {int(item.get("id", 0)): item for item in analysis.get("samples", [])
+               if isinstance(item, dict)}
+    matches = []
+    for frame in frames:
+        timestamp = float(frame["source_time"])
+        overlapping = [event for event in references
+                       if float(event["start_time"]) <= timestamp <= float(event["end_time"])]
+        if not overlapping:
+            continue
+        expected = normalize_text(" ".join(
+            str(event.get("corrected_text") or event.get("processed_text")
+                or event.get("original_text") or "") for event in overlapping))
+        sample = samples.get(int(frame["id"]), {})
+        predicted = normalize_text(str(sample.get("text", ""))) if sample.get("has_dialogue") else ""
+        if not expected:
+            continue
+        similarity = ratio(expected, predicted) if predicted else 0
+        matches.append((expected == predicted, similarity))
+
+    if not matches:
+        return {"exact_percent": None, "similarity_percent": None, "correct": 0, "total": 0}
+    correct = sum(1 for exact, _ in matches if exact)
+    return {"exact_percent": round(correct / len(matches) * 100, 1),
+            "similarity_percent": round(statistics.fmean(score for _, score in matches), 1),
+            "correct": correct, "total": len(matches)}
 
 
 def calibrate_video(path: Path, start: float, duration: int, sample_count: int,
                     model: str, language: str, regions: list[dict], settings: dict,
-                    key: str) -> dict:
-    frames = _frames(path, start, duration, sample_count)
-    analysis = _ask_vision(key, model, frames, regions, settings)
+                    key: str, progress: ProgressCallback | None = None,
+                    reviewed_events: list[dict] | None = None) -> dict:
+    _report_progress(progress, 1, "Validando as configurações e o trecho selecionado…")
+    frames = _frames(path, start, duration, sample_count, progress)
+    analysis = _ask_vision(key, model, frames, regions, settings, language, progress)
     samples = analysis.get("samples", [])
     references = {int(item.get("id", 0)): str(item.get("text", "")).strip()
                   for item in samples if isinstance(item, dict) and item.get("has_dialogue")}
+    reviewed_accuracy = _reviewed_accuracy(analysis, frames, reviewed_events or [])
     suggested_region = _proposed_region(analysis, frames, regions)
     suggested_settings = _settings_recommendation(analysis, settings)
     current_region = regions[0] if regions else suggested_region
     score = {"current": None, "suggested": None}
     if current_region:
+        _report_progress(progress, 70, "Iniciando a conferência local com PaddleOCR…")
         engine = OcrEngine(language, settings)
         engine.open()
-        score["current"] = _similarity_score(engine, frames, references, current_region, settings)
+        score["current"] = _similarity_score(
+            engine, frames, references, current_region, settings, progress,
+            (72, 84), "Comparando a leitura atual")
         score["suggested"] = _similarity_score(engine, frames, references,
-                                               suggested_region or current_region, suggested_settings)
+                                               suggested_region or current_region, suggested_settings,
+                                               progress, (85, 97), "Testando os ajustes sugeridos")
     details = []
     for frame in frames:
         result = next((item for item in samples if isinstance(item, dict)
@@ -246,7 +322,12 @@ def calibrate_video(path: Path, start: float, duration: int, sample_count: int,
         details.append({"id": frame["id"], "source_time": frame["source_time"],
                         "has_dialogue": bool(result.get("has_dialogue")),
                         "text": str(result.get("text", ""))[:500]})
+    estimate = score["suggested"] if score["suggested"] is not None else score["current"]
+    _report_progress(progress, 99, "Organizando o resultado e a sugestão para revisão…")
     return {"model": model, "sample_count": len(frames), "duration_seconds": duration,
             "samples": details, "suggested_region": suggested_region,
             "suggested_settings": suggested_settings, "similarity": score,
+            "reviewed_accuracy": reviewed_accuracy,
+            "estimated_agreement_percent": estimate,
+            "agreement_method": "Concordância aproximada do PaddleOCR com a transcrição da IA nos frames analisados; não é uma medida validada contra correções humanas.",
             "notes": str(analysis.get("notes", ""))[:1000]}

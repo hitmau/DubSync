@@ -25,7 +25,8 @@ from ..events.processor import DialogueProcessor
 from ..ocr.engine import OcrEngine
 from .file_source import FileVideoSource, probe_video_duration
 from .video_plan import linked_video_chain, video_identity
-from .youtube_download import download_best_video, validate_youtube_url
+from .youtube_download import (SUPPORTED_COOKIE_BROWSERS, browser_auth_status,
+                               download_best_video, validate_youtube_url)
 from .youtube_source import YoutubeFrameSource, video_canvas_snapshot, youtube_watch_url
 from ..projects.context import current_project_id
 from ..projects.storage import ProjectStorage
@@ -117,8 +118,16 @@ def validate_regions(items: list[dict] | None) -> list[dict]:
         character_detection = {
             "enabled": bool(character_detection.get("enabled", False)),
             "prefix_before_colon": bool(character_detection.get("prefix_before_colon", True)),
+            "delimiter": str(character_detection.get("delimiter", ":")
+                              if character_detection.get("delimiter", ":") is not None else ":").strip(),
+            # Older ROI configs had no activation flag for color matching; keep
+            # their existing mappings active while new configs can disable it.
+            "color_enabled": bool(character_detection.get("color_enabled", bool(color_rules))),
             "color_rules": color_rules,
         }
+        if character_detection["enabled"] and character_detection["prefix_before_colon"] and (
+                len(character_detection["delimiter"]) != 1 or character_detection["delimiter"].isspace()):
+            raise ValueError("O divisor de personagem precisa ser um único caractere não vazio.")
         result.append({**spec, "name": str(item.get("name", f"area-{index + 1}"))[:48],
                        "roi_id": str(item.get("roi_id") or uuid.uuid4())[:96],
                        "enabled": bool(item.get("enabled", True)),
@@ -353,7 +362,8 @@ class YoutubeDownloadJob:
             else:
                 self.detail = "Baixando somente a faixa de vídeo, na melhor qualidade disponível."
                 result = download_best_video(self.source_config["url"], VIDEO_LIBRARY_DIR,
-                                             self._download_progress, self.stop_requested)
+                                             self._download_progress, self.stop_requested,
+                                             self.source_config.get("cookies_from_browser"))
             if self.stop_requested.is_set():
                 self.store.set_session_state(self.session_id, "stopped")
                 self.detail = "Download cancelado."
@@ -392,6 +402,18 @@ class YoutubeDownloadJob:
                             "audio_streams": 0, "downloaded_at": downloaded_at},
                            ensure_ascii=False, indent=2), encoding="utf-8")
             self.store.update_session_config(self.session_id, config)
+            project_video_id = str(config.get("project_video_id") or "")
+            if project_video_id:
+                self.store.update_project_video(project_video_id, {
+                    "title": str(result.get("title") or "")[:240],
+                    "source_uri": self.source_config["url"],
+                    "source_key": f"youtube:{result.get('video_id') or ''}",
+                    "duration_seconds": video_duration,
+                    "status": "ready",
+                    "metadata_json": {key: result.get(key) for key in (
+                        "video_id", "format_id", "video_codec", "width", "height", "size_bytes"
+                    )} | {"downloaded_path": result["path"], "downloaded_at": downloaded_at},
+                })
             self.source_config.update(config)
             source = FileVideoSource(result["path"], self.session_id, start, duration)
             self.latest_frame = source.preview_at(start).image
@@ -430,6 +452,8 @@ class YoutubeDownloadJob:
                 completed_config.update({"analysis_completed": True,
                                          "analysis_completed_at": datetime.now(timezone.utc).isoformat()})
                 self.store.update_session_config(self.session_id, completed_config)
+                if completed_config.get("project_video_id"):
+                    self.store.update_project_video(completed_config["project_video_id"], {"status": "complete"})
             self.store.set_session_state(self.session_id, state)
             self.detail = "Análise concluída." if state == "complete" else "Análise interrompida pelo usuário."
             (self.source_dir / "result.json").write_text(json.dumps(self.stats, ensure_ascii=False, indent=2),
@@ -439,6 +463,8 @@ class YoutubeDownloadJob:
             self.error = None if state == "stopped" else f"{type(exc).__name__}: {exc}"
             self.detail = "Download cancelado." if state == "stopped" else "O download foi interrompido."
             self.store.set_session_state(self.session_id, state, self.error)
+            if state == "failed" and self.source_config.get("project_video_id"):
+                self.store.update_project_video(self.source_config["project_video_id"], {"status": "failed"})
         except Exception as exc:
             if self.stop_requested.is_set():
                 self.error = None
@@ -448,6 +474,11 @@ class YoutubeDownloadJob:
                 self.error = f"{type(exc).__name__}: {exc}"
                 self.detail = "Não foi possível preparar ou analisar o vídeo. Consulte o erro da sessão."
                 self.store.set_session_state(self.session_id, "failed", self.error)
+                if self.source_config.get("project_video_id"):
+                    downloaded = self.source_config.get("downloaded_path")
+                    self.store.update_project_video(self.source_config["project_video_id"], {
+                        "status": "ready" if downloaded and Path(downloaded).is_file() else "failed"
+                    })
         finally:
             self.ready.set()
             if source:
@@ -557,15 +588,35 @@ class SessionManager:
             self.busy = False
 
     def prepare_youtube(self, url: str, start: float, duration: float, language: str,
-                        segment_duration_seconds: int = 60) -> dict:
+                        segment_duration_seconds: int = 60,
+                        project_video_id: str | None = None,
+                        cookies_from_browser: str | None = None) -> dict:
         video_id = validate_youtube_url(url)
         validate_duration(duration, start)
         if not 5 <= segment_duration_seconds <= 900:
             raise ValueError("A duração dos blocos precisa ficar entre 5 e 900 segundos.")
+        cookies_browser = (cookies_from_browser or "").strip().lower()
+        if cookies_browser in {"", "none"}:
+            cookies_browser = None
+        elif cookies_browser not in SUPPORTED_COOKIE_BROWSERS:
+            raise ValueError("Escolha Edge, Chrome ou Firefox para autenticar no YouTube.")
+        if cookies_browser:
+            auth_status = browser_auth_status(cookies_browser)
+            if auth_status["status"] == "locked":
+                raise ValueError(auth_status["message"])
         session_id = str(uuid.uuid4())
         config = {"url": url, "start": float(start), "duration": float(duration),
                   "mode": "youtube_download", "video_only": True,
-                  "segment_duration_seconds": segment_duration_seconds, "block_index": 1}
+                  "segment_duration_seconds": segment_duration_seconds, "block_index": 1,
+                  "video_id": video_id, "cookies_from_browser": cookies_browser}
+        if project_video_id:
+            video = self.store.project_video(project_video_id)
+            if not video:
+                raise ValueError("A parte de vídeo selecionada não pertence a este projeto.")
+        else:
+            project_video_id = self.store.ensure_project_video(
+                "youtube", url, config, block_duration_seconds=duration)
+        config["project_video_id"] = project_video_id
         with self.lock:
             if self.busy:
                 raise ValueError("Encerre a sessão ativa antes de iniciar outra sessão.")
@@ -584,11 +635,16 @@ class SessionManager:
                                  and abs(float(existing["requested_duration"]) - float(duration)) < 0.001)
                 if not same_interval:
                     continue
+                if project_video_id and existing.get("project_video_id") not in {None, project_video_id}:
+                    continue
                 if existing["state"] == "complete" and existing_config.get("analysis_completed", True):
                     return {"session_id": existing["session_id"], "state": "complete", "reused": True}
                 if (existing["state"] in {"failed", "stopped"}
                         and existing_config.get("mode") == "youtube_download"
                         and not existing_config.get("analysis_started")):
+                    existing_config["cookies_from_browser"] = cookies_browser
+                    self.store.update_session_config(existing["session_id"], existing_config)
+                    self._job(existing["session_id"]).source_config = existing_config
                     return {**self.resume(existing["session_id"]), "resumed": True}
 
             reusable = next((item for item in existing_sessions
@@ -611,7 +667,8 @@ class SessionManager:
             self.busy = True
             try:
                 source_dir = self._new_session_asset_dir(session_id, config)
-                self.store.create_session(session_id, "youtube", url, float(start), float(duration), language, config)
+                self.store.create_session(session_id, "youtube", url, float(start), float(duration), language,
+                                          config, project_video_id=project_video_id)
             except Exception:
                 self.busy = False
                 raise
@@ -650,7 +707,8 @@ class SessionManager:
         return {"session_id": session_id, "state": "starting", "path": session["config_json"]["downloaded_path"]}
 
     def start_file(self, path: str, start: float, duration: float, language: str,
-                   regions: list[dict] | None, continuation: dict | None = None) -> dict:
+                   regions: list[dict] | None, continuation: dict | None = None,
+                   project_video_id: str | None = None) -> dict:
         validate_duration(duration, start)
         video_path = Path(path).expanduser().resolve(strict=True)
         if not video_path.is_file():
@@ -699,6 +757,16 @@ class SessionManager:
                     })
             except (OSError, json.JSONDecodeError, TypeError):
                 pass
+        project_video_id = (continuation or {}).get("project_video_id") or project_video_id
+        if project_video_id:
+            video = self.store.project_video(project_video_id)
+            if not video:
+                raise ValueError("A parte de vídeo selecionada não pertence a este projeto.")
+        else:
+            project_video_id = self.store.ensure_project_video(
+                "file", str(video_path), config,
+                block_duration_seconds=float((continuation or {}).get("block_duration_requested") or duration))
+        config["project_video_id"] = project_video_id
         with self.lock:
             if self.busy:
                 raise ValueError("Encerre a sessão ativa antes de iniciar outra.")
@@ -707,7 +775,7 @@ class SessionManager:
                 config.setdefault("block_index", 1)
                 source_dir = self._new_session_asset_dir(session_id, config)
                 self.store.create_session(session_id, "file", str(video_path), float(start), float(actual_duration),
-                                          language, config, "queued")
+                                          language, config, "queued", project_video_id=project_video_id)
             except Exception:
                 self.busy = False
                 raise
@@ -748,7 +816,9 @@ class SessionManager:
             continuation={"block_index": block_index, "previous_session_id": previous_session_id,
                           "sector_index": int(config.get("sector_index", 1)),
                           "block_duration_requested": float(duration_seconds),
-                          "block_duration_clamped": actual < float(duration_seconds)},
+                          "block_duration_clamped": actual < float(duration_seconds),
+                          "project_video_id": config.get("project_video_id")},
+            project_video_id=config.get("project_video_id"),
         )
 
     def _sector_root(self, session_id: str) -> tuple[dict, list[dict]]:
@@ -788,9 +858,18 @@ class SessionManager:
         if any(video_identity(item) != video_identity(root) for item in chain[chain.index(root) + 1:]):
             raise ValueError("Este setor já foi continuado em outro vídeo.")
         duration = probe_video_duration(next_path)
+        existing_planned = (root.get("config_json") or {}).get("planned_next_video") or {}
+        project_video_id = existing_planned.get("project_video_id")
+        if existing_planned.get("path") != str(next_path) or not project_video_id:
+            project_video_id = self.store.create_project_video(
+                current["project_id"], "file", str(next_path),
+                "file:" + os.path.normcase(str(next_path)), next_path.stem, duration,
+                float(block_duration_seconds), "planned", {"planned_by": "video_sequence"},
+            )["project_video_id"]
         planned = {"path": str(next_path), "duration": duration,
                    "block_duration_seconds": float(block_duration_seconds),
-                   "size": next_path.stat().st_size, "mtime_ns": next_path.stat().st_mtime_ns}
+                   "size": next_path.stat().st_size, "mtime_ns": next_path.stat().st_mtime_ns,
+                   "project_video_id": project_video_id}
         config = dict(root.get("config_json") or {})
         config["planned_next_video"] = planned
         self.store.update_session_config(root["session_id"], config)
@@ -832,7 +911,9 @@ class SessionManager:
             continuation={"block_index": int(config.get("block_index", 1)) + 1,
                           "previous_session_id": previous_session_id,
                           "sector_index": int(config.get("sector_index", 1)) + 1,
-                          "block_duration_requested": step},
+                          "block_duration_requested": step,
+                          "project_video_id": planned.get("project_video_id")},
+            project_video_id=planned.get("project_video_id"),
         )
         return result
 
@@ -939,6 +1020,44 @@ class SessionManager:
         result = self.resume_file(session_id)
         result["removed_events"] = removed
         return result
+
+    def clear_stopped_session_events(self, session_id: str) -> dict:
+        """Clear one explicitly cancelled block without deleting its session or source video."""
+        row = self.store.session(session_id)
+        if not row:
+            raise KeyError(session_id)
+        if row["state"] in {"queued", "downloading", "preparing", "running", "processing", "pausing", "stopping"}:
+            raise ValueError("Aguarde a interrupção segura do bloco antes de limpar os dados.")
+        if row["state"] not in {"paused", "stopped", "failed", "complete"}:
+            raise ValueError("Somente um bloco interrompido ou concluído pode ter os dados limpos.")
+
+        with self.lock:
+            row = self.store.session(session_id)
+            if not row or row["state"] in {"queued", "downloading", "preparing", "running", "processing", "pausing", "stopping"}:
+                raise ValueError("O bloco voltou a processar. Aguarde a interrupção antes de limpar os dados.")
+            removed = self.store.clear_session_events(session_id)
+            config = dict(row.get("config_json") or {})
+            for key in ("resume_source_time", "resume_video_size", "resume_video_mtime_ns", "analysis_totals",
+                        "analysis_started", "analysis_started_at", "analysis_completed", "analysis_completed_at"):
+                config.pop(key, None)
+            self.store.update_session_config(session_id, config)
+
+            state = "stopped"
+            job = self.jobs.get(session_id)
+            if job:
+                job.stats = None
+                job.progress = {**job.progress, "stage": "stopped",
+                                "events_created": 0, "events_deduplicated": 0,
+                                "activity_message": "Análise cancelada; as legendas e evidências deste bloco foram limpas."}
+            self.store.set_session_state(session_id, state)
+
+            if session_id in self.file_progress:
+                previous = self.file_progress[session_id]
+                self._update_file_progress(session_id, {
+                    **previous, "stage": "stopped", "events_created": 0, "events_deduplicated": 0,
+                    "activity_message": "Análise cancelada; as legendas e evidências deste bloco foram limpas.",
+                })
+            return {"session_id": session_id, "deleted_events": removed, "state": state}
 
     def organize_video(self, session_id: str) -> dict:
         """Expose an older session's downloaded source in the project's easy-to-find video library."""

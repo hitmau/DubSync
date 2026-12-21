@@ -4,7 +4,8 @@
   const $ = (selector) => document.querySelector(selector);
   const dialog = $("#omnivoiceMonitorDialog");
   const headerButton = $("#omnivoiceHeaderButton");
-  if (!dialog || !headerButton) return;
+  const dubbingButton = $("#dubModelBadge");
+  if (!dialog || (!headerButton && !dubbingButton)) return;
 
   let providerState = null;
   let runtime = null;
@@ -41,6 +42,7 @@
   function renderHeader() {
     const provider = providerState || {};
     const badge = headerButton;
+    if (!badge) return;
     const loaded = Boolean(provider.api_online && provider.model_loaded);
     const loading = Boolean(provider.build_running || (provider.api_online && !provider.model_loaded && !provider.error));
     const queueCounts = dubbingQueue?.counts || {};
@@ -58,13 +60,10 @@
     badge.setAttribute("aria-label", badge.title);
   }
 
-  async function refreshProject() {
-    try {
-      const overview = await getJson("/api/dubbing/overview");
-      const project = overview.project || {};
-      text("#projectHeaderName", project.name || project.game_title || "Projeto");
-      text("#projectHeaderLanguage", String(project.dub_language || "pt-BR").toUpperCase());
-    } catch { /* Keep the project name already rendered in the header. */ }
+  function refreshProject() {
+    const project = window.DUBSYNC_PROJECT || {};
+    text("#projectHeaderName", project.name || project.game_title || "Projeto");
+    text("#projectHeaderLanguage", String(project.dub_language || "pt-BR").toUpperCase());
   }
 
   function drawChart(selector, samples, key, color, label) {
@@ -81,7 +80,7 @@
     context.clearRect(0, 0, width, height);
     const left = 35, right = 8, top = 8, bottom = 20;
     const plotWidth = width - left - right, plotHeight = height - top - bottom;
-    context.font = '8px "Segoe UI", Arial, sans-serif';
+    context.font = `${window.getDubSyncFontSize?.("metadata") ?? 10}px "Segoe UI", Arial, sans-serif`;
     context.textAlign = "right";
     for (let tick = 0; tick <= 100; tick += 25) {
       const y = top + plotHeight * (1 - tick / 100);
@@ -197,17 +196,19 @@
     } finally { busy = false; }
   }
 
-  headerButton.addEventListener("click", () => {
+  function openMonitor() {
     if (!dialog.open) dialog.showModal();
     void refresh();
     clearInterval(detailTimer);
     detailTimer = setInterval(() => { if (dialog.open) void refresh(); }, 2000);
-  });
+  }
+  headerButton?.addEventListener("click", openMonitor);
+  dubbingButton?.addEventListener("click", openMonitor);
   $("#omnivoiceMonitorClose").addEventListener("click", () => dialog.close());
   dialog.addEventListener("click", (event) => { if (event.target === dialog) dialog.close(); });
   dialog.addEventListener("close", () => { clearInterval(detailTimer); detailTimer = 0; });
 
-  void refreshProject();
+  refreshProject();
   void refresh();
   setInterval(() => { if (!dialog.open) void refresh(); }, 15000);
   window.addEventListener("resize", () => { if (dialog.open) renderDetails(); });
