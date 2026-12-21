@@ -1,0 +1,3 @@
+name = DubSync Teardown PTBR
+author = DubSync
+description = Tradução comunitária não oficial PT-BR para o jogo base e DLC Folkrace. Ative o mod global e selecione Espanhol (slot 2). Parte do texto foi traduzida automaticamente e pode conter imprecisões.
