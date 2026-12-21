@@ -5,11 +5,12 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>DubSync — Integração · {{ project.game_title or project.name }}</title>
   <link rel="icon" type="image/svg+xml" href="/static/dubsync-icon.svg?v=20261004">
-  <link rel="stylesheet" href="/static/integration.css?v=20261008-1">
+  <link rel="stylesheet" href="/static/integration.css?v=20261221-manager2">
   <link rel="stylesheet" href="/static/shared-nav.css?v=20261007-2">
   <script>
     window.DUBSYNC_PROJECT_ID = {{ project.project_id|tojson }};
     window.DUBSYNC_PROJECT = {{ project|tojson }};
+    if (new URLSearchParams(window.location.search).get("desktop") === "1") document.documentElement.dataset.desktopEmbedded = "true";
     (() => {
       const projectId = window.DUBSYNC_PROJECT_ID;
       const nativeFetch = window.fetch.bind(window);
@@ -120,7 +121,8 @@
 
           <section class="game-page" data-game-page="config" hidden>
             <article class="panel form-panel">
-              <header class="card-heading"><span class="card-icon blue">⚙</span><div><h3>Configuração do perfil</h3><p>Build, executável, idioma e formato do áudio derivado.</p></div></header>
+              <header class="card-heading"><span class="card-icon blue">⚙</span><div><h3>Configuração do perfil</h3><p>Build, executável, idioma e formato do áudio derivado.</p></div><button id="detectProfileButton" class="button primary detect-profile-button" type="button" title="Procura a pasta do jogo, o executável, a loja, o build e a engine. Só lê arquivos; não grava nada na pasta do jogo.">✨ Detectar automaticamente</button></header>
+              <div id="detectBanner" class="detect-banner" hidden><b id="detectTitle"></b><p id="detectNotes"></p></div>
               <form id="profileForm" class="integration-form">
                 <div class="form-grid">
                   <label title="Tecnologia do jogo. Selecione uma sugestão ou digite outra engine.">Engine<input name="engine" list="engineSuggestions" maxlength="80" placeholder="Unity IL2CPP" title="Engine usada pelo jogo; REPLACED usa Unity IL2CPP"></label>
@@ -135,8 +137,15 @@
                   <label title="Formato dos arquivos derivados do pacote; os masters WAV continuam intactos">Formato do pacote<select name="audio_format" title="OGG para uso normal; WAV para prova rápida"><option value="ogg">OGG Vorbis</option><option value="wav">WAV · smoke test</option></select></label>
                   <label title="Taxa de compressão dos arquivos OGG em kilobits por segundo">Taxa OGG<input name="bitrate_kbps" type="number" list="bitrateSuggestions" min="32" max="192" step="1" value="64" title="Escolha uma sugestão ou informe uma taxa entre 32 e 192 kbps"></label>
                   <datalist id="bitrateSuggestions"><option value="48"><option value="64"><option value="96"><option value="128"><option value="160"><option value="192"></datalist>
+                  <div class="wide mix-control" title="Equilíbrio entre a voz original do jogo e a dublagem nova.">
+                    <span class="volume-control-heading"><span>Mistura: voz original × dublagem</span><output id="mixValue">Só dublagem</output></span>
+                    <div class="mix-slider-row"><small>Original</small><input id="mixBalance" name="mix_balance" type="range" min="0" max="100" step="5" value="100" aria-describedby="mixNote"><small>Dublagem</small></div>
+                    <label class="mix-auto"><input id="mixAuto" type="checkbox"> Automático: abaixar a voz original só enquanto a dublagem fala</label>
+                    <input type="hidden" name="mix_mode" id="mixMode" value="manual">
+                    <small id="mixNote">Esquerda: só a voz original. Meio: as duas a 50%. Direita: só a dublagem. No automático, o DubSync detecta a voz original e a abaixa para a dublagem sobressair. Música e efeitos ficam no volume original.</small>
+                  </div>
                   <label class="wide volume-control" title="Ajusta somente as falas reproduzidas pelo DubSync no jogo. O volume mestre do jogo continua afetando todos os sons.">
-                    <span class="volume-control-heading"><span>Volume das falas do DubSync</span><output id="dubSyncVolumeValue" for="dubSyncVolume">100%</output></span>
+                    <span class="volume-control-heading"><span>Ganho da dublagem</span><output id="dubSyncVolumeValue" for="dubSyncVolume">100%</output></span>
                     <input id="dubSyncVolume" name="volume_percent" type="range" min="0" max="200" step="5" value="100" aria-describedby="dubSyncVolumeNote">
                     <small id="dubSyncVolumeNote">100% mantém o nível original; 0% silencia as falas dubladas. Acima de 100% pode haver distorção. Não precisa gerar os áudios novamente.</small>
                   </label>
@@ -170,11 +179,22 @@
           </section>
 
           <section class="game-page" data-game-page="publication" hidden>
+            <article class="panel voice-pack-panel" id="voicePackPanel">
+              <header class="card-heading"><span class="card-icon blue">♫</span><div><h3>Pacote de vozes · arquivos do jogo</h3><p>Gera os arquivos de voz dublados com o mesmo nome dos originais, já misturados conforme a Configuração, e instala no jogo guardando os originais em <code>_DubSync_originais</code>.</p></div></header>
+              <div class="publication-summary"><div><span>Falas aprovadas ligadas a arquivos</span><b id="voicePackLines">—</b></div><div><span>Último pacote</span><b id="voicePackLatest">Nenhum</b></div><div><span>No jogo</span><b id="voicePackInstalled">Original</b></div></div>
+              <p id="voicePackNote" class="form-note"></p>
+              <div class="form-actions voice-pack-actions"><span id="voicePackMessage" role="status"></span>
+                <button id="voicePackRestore" class="button outline" type="button" title="Devolve ao jogo os arquivos originais guardados">↺ Restaurar originais</button>
+                <button id="voicePackDownload" class="button outline" type="button" title="Baixar o pacote portátil (ZIP com instalador e restaurador)">⤓ Baixar ZIP</button>
+                <button id="voicePackInstall" class="button outline" type="button" title="Copia os arquivos dublados para a pasta do jogo, guardando os originais">▶ Instalar no jogo</button>
+                <button id="voicePackBuild" class="button primary" type="button" title="Gera os arquivos dublados com as falas aprovadas">Gerar pacote de vozes</button>
+              </div>
+            </article>
             <article class="panel publication-panel">
               <header class="card-heading"><span class="card-icon blue">⇧</span><div><h3>Sincronização com o jogo</h3><p>Ao aprovar ou rejeitar um take, o DubSync atualiza o pacote e o ativa na pasta do REPLACED. Use a ação manual para forçar uma atualização.</p></div></header>
               <div class="publication-summary"><div><span>Formato</span><b id="publicationFormat">OGG Vorbis</b></div><div><span>Falas elegíveis</span><b id="publicationEligible">0</b></div><div><span>Adaptador</span><b id="publicationAdapter">Pendente</b></div></div>
               <label class="version-field" title="Identificador da versão do ZIP que será gerado">Versão do pacote<input id="packageVersion" value="0.1.0" maxlength="48" title="Exemplo: 0.1.0"></label>
-              <div class="form-actions"><span id="packageMessage" role="status"></span><button id="buildPackageButton" class="button primary" type="button" title="Gerar e ativar imediatamente o pacote com os takes aprovados">Sincronizar agora</button></div>
+              <div class="form-actions"><span id="packageMessage" role="status"></span><button id="pluginManagerDownload" class="button outline" type="button" title="Aplicativo separado: encontra os jogos da Steam e da Epic, mostra as dublagens dos repositórios, avisa das atualizações e instala">⤓ Baixar gerenciador de plugins</button><button id="buildPackageButton" class="button primary" type="button" title="Gerar e ativar imediatamente o pacote com os takes aprovados">Sincronizar agora</button></div>
               <div id="packageResult" class="package-result" hidden></div>
               <div id="packageHistory" class="package-history"></div>
             </article>
@@ -209,6 +229,6 @@
     </section>
     <div id="integrationToast" class="toast" role="status" aria-live="polite"></div>
   </main>
-  <script src="/static/integration.js?v=20261008-1" defer></script>
+  <script src="/static/integration.js?v=20261221-manager" defer></script>
 </body>
 </html>

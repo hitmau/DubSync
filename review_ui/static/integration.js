@@ -86,6 +86,9 @@
     form.elements.bitrate_kbps.value = profile?.audio_profile_json?.bitrate_kbps || 64;
     form.elements.volume_percent.value = profile?.audio_profile_json?.volume_percent ?? 100;
     $("#dubSyncVolumeValue").value = `${form.elements.volume_percent.value}%`;
+    form.elements.mix_balance.value = profile?.audio_profile_json?.mix_balance ?? 100;
+    $("#mixAuto").checked = profile?.audio_profile_json?.mix_mode === "auto";
+    updateMixLabel();
     $("#heroBuildLabel").textContent = profile?.build?.version ? `Build ${profile.build.version}` : "Build não configurada";
     $("#summaryExecutable").textContent = profile?.executable_path || "Não configurado";
     $("#summaryEngine").textContent = profile?.engine || "—";
@@ -219,6 +222,7 @@
     }).join("")}`;
   }
 
+  let detectTried = false;
   async function reload() {
     try {
       const [profileData, pluginsData, mapData, testsData] = await Promise.all([
@@ -238,6 +242,8 @@
       state.testRuns = testsData.test_runs || [];
       setActivePluginSelect();
       fillProfile();
+      if (!state.profile && !detectTried) { detectTried = true; void detectProfile(false); }
+      void loadVoicePack();
       renderCatalog();
       renderMapping();
       renderTestRuns();
@@ -311,6 +317,7 @@
     const body = Object.fromEntries(form.entries());
     body.bitrate_kbps = Number(body.bitrate_kbps);
     body.volume_percent = Number(body.volume_percent);
+    body.mix_balance = Number($("#mixBalance").value);
     const message = $("#profileSaveMessage");
     message.textContent = "Salvando...";
     try {
@@ -324,6 +331,173 @@
       toast("Perfil do jogo atualizado.");
     } catch (error) { message.textContent = error.message; toast(error.message, true); }
   });
+
+  async function detectProfile(userRequested = true) {
+    const button = $("#detectProfileButton"), form = $("#profileForm");
+    button.disabled = true; button.textContent = "Detectando…";
+    try {
+      const result = await request("/api/integration/profile/detect");
+      const fields = result.fields || {}, confidence = result.confidence || {};
+      form.querySelectorAll(".needs-review").forEach((element) => element.classList.remove("needs-review"));
+      let review = 0;
+      for (const key of ["install_root", "executable_path", "engine", "platform", "build_version", "language", "audio_format"]) {
+        const input = form.elements[key];
+        if (!input) continue;
+        if (fields[key]) input.value = fields[key];
+        if (["review", "missing"].includes(confidence[key])) {
+          input.classList.add("needs-review"); review++;
+          input.dataset.reviewTitle = input.title;
+          input.title = confidence[key] === "missing" ? "Não encontrei este valor automaticamente. Preencha ou use o botão ao lado." : "Valor sugerido automaticamente. Confira antes de salvar.";
+        }
+      }
+      const banner = $("#detectBanner");
+      banner.hidden = false;
+      banner.classList.toggle("ok", Boolean(result.found) && !review);
+      $("#detectTitle").textContent = !result.found ? "Não encontrei o jogo automaticamente."
+        : review ? `Detectado. ${review} campo(s) em amarelo precisam da sua revisão.` : "Tudo detectado. Confira e clique em Salvar configuração.";
+      $("#detectNotes").textContent = (result.notes || []).join("\n");
+      $("#profileSaveMessage").textContent = "Os valores detectados ainda não foram salvos.";
+      if (!userRequested && result.found && fields.install_root) {
+        // First visit without a profile: register what was found right away.
+        const body = Object.fromEntries(new FormData(form).entries());
+        body.bitrate_kbps = Number(body.bitrate_kbps); body.volume_percent = Number(body.volume_percent);
+        body.mix_balance = Number($("#mixBalance").value);
+        const saved = await request("/api/integration/profile", { method: "PUT", body: JSON.stringify(body) });
+        state.profile = saved.profile;
+        fillProfile(); setActivePluginSelect(); renderCatalog(); renderPackage(); renderTestRuns(); updateCounts();
+        $("#detectTitle").textContent = review ? `Dados detectados e salvos. Confira ${review} campo(s) em amarelo.` : "Dados detectados e salvos.";
+        $("#profileSaveMessage").textContent = "Configuração salva automaticamente.";
+      }
+    } catch (error) { if (userRequested) toast(error.message, true); }
+    finally { button.disabled = false; button.textContent = "✨ Detectar automaticamente"; }
+  }
+  $("#detectProfileButton").addEventListener("click", () => void detectProfile(true));
+  $("#profileForm").addEventListener("input", (event) => {
+    if (event.target.classList?.contains("needs-review")) {
+      event.target.classList.remove("needs-review");
+      if (event.target.dataset.reviewTitle !== undefined) event.target.title = event.target.dataset.reviewTitle;
+    }
+  });
+  $("#profileForm").addEventListener("submit", () => { $("#detectBanner").hidden = true; }, true);
+
+  const packButtons = ["#voicePackRestore", "#voicePackDownload", "#voicePackInstall", "#voicePackBuild"].map((id) => $(id));
+  const packLabels = new Map(packButtons.map((button) => [button, button.textContent]));
+  let packBusy = false;
+  let packResult = null; // last finished action: { button, state: "done" | "failed", text }
+  function setPackButton(button, state = "", text = packLabels.get(button)) {
+    button.classList.remove("is-busy", "is-done", "is-failed");
+    if (state) button.classList.add(`is-${state}`);
+    button.setAttribute("aria-busy", String(state === "busy"));
+    button.textContent = text;
+  }
+  async function loadVoicePack() {
+    try { renderVoicePack(await request("/api/integration/voice-pack")); }
+    catch (error) { $("#voicePackNote").textContent = error.message; }
+  }
+  function renderVoicePack(data) {
+    const latest = data?.latest, installed = data?.installed;
+    $("#voicePackLines").textContent = String(data?.approved_linked_lines ?? 0);
+    $("#voicePackLatest").textContent = latest ? `${latest.lines} fala(s) · ${latest.files} arquivo(s) · ${new Date(latest.created_at).toLocaleString("pt-BR")}` : "Nenhum";
+    $("#voicePackInstalled").textContent = installed ? `Dublagem instalada (${installed.files} arquivo(s))` : "Original";
+    if (!packBusy) {
+      packButtons.forEach((button) => setPackButton(button));
+      // Installing is a lasting state: stay green while the game holds the newest pack.
+      if (latest && installed && installed.pack_id === latest.pack_id && installed.files >= latest.files)
+        setPackButton($("#voicePackInstall"), "done", "✓ Instalado no jogo");
+      if (packResult) setPackButton(packResult.button, packResult.state, packResult.text);
+      $("#voicePackBuild").disabled = false;
+      $("#voicePackInstall").disabled = !latest;
+      $("#voicePackDownload").disabled = !latest;
+      $("#voicePackRestore").disabled = !installed;
+    }
+    $("#voicePackNote").textContent = !data?.approved_linked_lines
+      ? "Aprove takes na Dublagem para gerar o pacote."
+      : latest && installed && installed.pack_id !== latest.pack_id
+        ? "Há um pacote mais novo que o instalado no jogo. Instale de novo para atualizar."
+        : "";
+  }
+  async function voicePackAction(button, busy, finished, run) {
+    if (packBusy) return;
+    packBusy = true; packResult = null;
+    packButtons.forEach((item) => { setPackButton(item); item.disabled = true; });
+    setPackButton(button, "busy", busy);
+    $("#voicePackMessage").textContent = busy;
+    try {
+      const { message, complete = true } = await run();
+      packResult = complete ? { button, state: "done", text: finished } : { button, state: "failed", text: "! Incompleto" };
+      $("#voicePackMessage").textContent = message; toast(message, !complete);
+    } catch (error) {
+      packResult = { button, state: "failed", text: "✕ Falhou, tentar de novo" };
+      $("#voicePackMessage").textContent = error.message; toast(error.message, true);
+    } finally {
+      packBusy = false;
+      setPackButton(button, packResult.state, packResult.text);
+      packButtons.forEach((item) => { item.disabled = false; });
+      await loadVoicePack();
+    }
+  }
+  async function saveDownload(address, fallback) {
+    const response = await fetch(address);
+    if (!response.ok) throw new Error((await response.json().catch(() => null))?.detail?.message || `Falha HTTP ${response.status}`);
+    const name = /filename="?([^";]+)"?/.exec(response.headers.get("content-disposition") || "")?.[1] || fallback;
+    const url = URL.createObjectURL(await response.blob());
+    const link = document.createElement("a");
+    link.href = url; link.download = name; document.body.append(link); link.click(); link.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 60000);
+    return name;
+  }
+  packLabels.set($("#pluginManagerDownload"), $("#pluginManagerDownload").textContent);
+  $("#pluginManagerDownload").addEventListener("click", async (event) => {
+    const button = event.currentTarget;
+    button.disabled = true;
+    setPackButton(button, "busy", "Baixando…");
+    try {
+      const name = await saveDownload("/api/integration/plugin-manager/download", "DubSync-Plugins.exe");
+      setPackButton(button, "done", "✓ Gerenciador baixado");
+      toast(`${name} salvo na pasta de downloads.`);
+    } catch (error) {
+      setPackButton(button, "failed", "✕ Falhou, tentar de novo");
+      toast(error.message, true);
+    } finally { button.disabled = false; }
+  });
+  const packPost = (action) => request(`/api/integration/voice-pack/${action}`, { method: "POST" });
+  $("#voicePackBuild").addEventListener("click", (event) => voicePackAction(event.currentTarget, "Gerando…", "✓ Pacote gerado", async () => {
+    const result = await packPost("build");
+    return { message: `Pacote gerado: ${result.lines} fala(s) em ${result.files} arquivo(s).`
+      + (result.not_separated?.length ? ` Sem separar a voz (música e efeitos também abaixam): ${result.not_separated.join(", ")}.` : "")
+      + (result.approximate?.length ? ` Separação aproximada da voz: ${result.approximate.join(", ")}.` : "") };
+  }));
+  $("#voicePackInstall").addEventListener("click", (event) => {
+    if (!confirm("Instalar a dublagem na pasta do jogo? Os arquivos originais serão guardados em _DubSync_originais e podem ser restaurados a qualquer momento.")) return;
+    voicePackAction(event.currentTarget, "Instalando…", "✓ Instalado no jogo", async () => {
+      const result = await packPost("install");
+      const skipped = result.skipped || [];
+      return { complete: !skipped.length, message: `Dublagem instalada em ${result.installed} arquivo(s).`
+        + (skipped.length ? ` Pulados: ${skipped.join("; ")}.` : "") + (result.installed ? " Feche e abra o jogo para ouvir." : "") };
+    });
+  });
+  $("#voicePackRestore").addEventListener("click", (event) => {
+    if (!confirm("Devolver os arquivos de voz originais ao jogo?")) return;
+    voicePackAction(event.currentTarget, "Restaurando…", "✓ Originais restaurados", async () => {
+      const result = await packPost("restore");
+      return { message: `${result.restored} arquivo(s) original(is) restaurado(s).` };
+    });
+  });
+  $("#voicePackDownload").addEventListener("click", (event) => voicePackAction(event.currentTarget, "Baixando…", "✓ ZIP baixado", async () => {
+    const name = await saveDownload("/api/integration/voice-pack/download", "pacote-de-vozes.zip");
+    return { message: `ZIP baixado: ${name}` };
+  }));
+
+  function updateMixLabel() {
+    const balance = Number($("#mixBalance").value), auto = $("#mixAuto").checked;
+    $("#mixMode").value = auto ? "auto" : "manual";
+    $("#mixBalance").disabled = auto;
+    $("#mixValue").value = auto ? "Automático"
+      : balance <= 0 ? "Só original" : balance >= 100 ? "Só dublagem"
+      : `Original ${100 - balance}% · Dublagem ${balance}%`;
+  }
+  $("#mixBalance").addEventListener("input", updateMixLabel);
+  $("#mixAuto").addEventListener("change", updateMixLabel);
 
   $("#dubSyncVolume").addEventListener("input", (event) => {
     $("#dubSyncVolumeValue").value = `${event.currentTarget.value}%`;

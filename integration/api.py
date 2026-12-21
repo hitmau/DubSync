@@ -20,6 +20,8 @@ class GameProfileBody(BaseModel):
     audio_format: str = Field(default="ogg", pattern=r"^(ogg|wav)$")
     bitrate_kbps: int = Field(default=64, ge=32, le=192)
     volume_percent: float = Field(default=100, ge=0, le=MAX_RUNTIME_VOLUME_PERCENT)
+    mix_mode: str = Field(default="manual", pattern=r"^(manual|auto)$")
+    mix_balance: float = Field(default=100, ge=0, le=100)
 
 
 class RuntimeVolumeBody(BaseModel):
@@ -83,6 +85,50 @@ def create_router(service: IntegrationService) -> APIRouter:
     @router.put("/profile")
     def put_profile(body: GameProfileBody):
         return call(service.save_profile, body.model_dump())
+
+    from .voice_files import VoicePackError, VoicePackService
+    voice_packs = VoicePackService(service.store, service.data_root)
+
+    def voice_call(operation, *args):
+        try:
+            return operation(service.project_id, *args)
+        except VoicePackError as error:
+            raise HTTPException(status_code=error.status_code,
+                                detail={"code": error.code, "message": error.message}) from error
+
+    @router.get("/voice-pack")
+    def voice_pack_status():
+        return voice_call(voice_packs.status)
+
+    @router.post("/voice-pack/build")
+    def voice_pack_build():
+        return voice_call(voice_packs.build)
+
+    @router.post("/voice-pack/install")
+    def voice_pack_install():
+        return voice_call(voice_packs.install)
+
+    @router.post("/voice-pack/restore")
+    def voice_pack_restore():
+        return voice_call(voice_packs.restore)
+
+    @router.get("/plugin-manager/download")
+    def plugin_manager_download():
+        path = Path(__file__).resolve().parents[1] / "desktop" / "artifacts" / "plugin-manager" / "DubSync.Plugins.exe"
+        if not path.is_file():
+            raise HTTPException(status_code=404, detail={
+                "code": "plugin_manager_missing",
+                "message": "O gerenciador ainda não foi publicado. Rode desktop/publish_plugin_manager.ps1."})
+        return FileResponse(path, media_type="application/vnd.microsoft.portable-executable", filename="DubSync-Plugins.exe")
+
+    @router.get("/voice-pack/download")
+    def voice_pack_download():
+        path = voice_call(voice_packs.zip_path)
+        return FileResponse(path, media_type="application/zip", filename=path.name)
+
+    @router.get("/profile/detect")
+    def detect_profile():
+        return call(service.detect_profile)
 
     @router.put("/profile/volume")
     def put_profile_volume(body: RuntimeVolumeBody):

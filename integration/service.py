@@ -92,6 +92,9 @@ def _runtime_text_key_variants(value: str | None) -> list[str]:
     return list(dict.fromkeys(variant for variant in variants if variant))
 
 
+RUNTIME_ONLY_AUDIO_KEYS = {"volume_percent", "mix_mode", "mix_balance"}
+
+
 class IntegrationError(Exception):
     def __init__(self, code: str, message: str, status_code: int = 400):
         super().__init__(message)
@@ -128,6 +131,21 @@ class IntegrationService:
                 "runtime_callback_observed": True,
                 "runtime_hook_confirmed": False,
             },
+        },
+        {
+            "plugin_id": "dubsync.voice-files",
+            "version": "0.1.0",
+            "api_version": 1,
+            "name": "Arquivos de voz (substituição com backup)",
+            "description": "Para jogos que leem arquivos de voz soltos (ex.: Soul Reaver 2): gera os arquivos dublados com o mesmo nome dos originais, misturados com a voz original, num pacote portátil com instalador e restaurador. Os originais ficam guardados em _DubSync_originais.",
+            "engines_json": ["any"],
+            "games_json": ["any"],
+            "capabilities_json": ["loose_voice_files", "offline_mix", "auto_ducking", "portable_pack", "backup_restore"],
+            "origin": "builtin",
+            "trust_status": "builtin",
+            "status": "installed",
+            "manifest_json": {"adapter_id": "dubsync.voice-files", "trigger_types": ["sr2_voice_clip", "voice_file"],
+                              "pack_format": "dubsync-voice-pack/1", "runtime_hook_confirmed": False},
         },
         {
             "plugin_id": "dubsync.visual-runtime",
@@ -216,6 +234,10 @@ class IntegrationService:
 
     def schedule_auto_publish(self, project_id: str | None = None, delay_seconds: float = 5.0) -> dict:
         project_id = project_id or self.project_id
+        with self.store.Session() as db:
+            project = db.get(DubbingProject, project_id)
+            if project and project.slug == "gta-v-enhanced":
+                return {"status": "deferred", "message": "Take gerado; aguardando montagem e instalação da cena GTA V."}
         profile = self.profile(project_id).get("profile")
         if not profile or not profile.get("game_build_id") or not profile.get("binding"):
             return {"status": "not_ready", "message": "Configure o build e o plugin antes de sincronizar takes."}
@@ -386,6 +408,22 @@ class IntegrationService:
                 and event.get("details", {}).get("matched_occurrence_id")), None)
             return {"profile": result, "project_id": project_id}
 
+    def detect_profile(self, project_id: str | None = None) -> dict:
+        """Suggest profile fields from the project's imported files, notes and the Steam library."""
+        from ..database.models import ProjectVideoRecord
+        from .detect import detect_profile
+        project_id = project_id or self.project_id
+        with self.store.Session() as db:
+            project = self._project(db, project_id)
+            hints = [row for row in db.scalars(select(ProjectVideoRecord.source_uri).where(
+                ProjectVideoRecord.project_id == project_id)).all() if row]
+            hints.append(project.notes or "")
+            info = {"game_title": project.game_title or project.name, "dub_language": project.dub_language,
+                    "game_version": project.game_version}
+        current = self.profile(project_id).get("profile") or {}
+        return {"project_id": project_id,
+                **detect_profile(hint_texts=hints, current=current, **info)}
+
     def set_runtime_volume(self, volume_percent: float, project_id: str | None = None) -> dict:
         project_id = project_id or self.project_id
         volume_percent = float(volume_percent)
@@ -427,6 +465,13 @@ class IntegrationService:
         if not math.isfinite(volume_percent) or not 0 <= volume_percent <= MAX_RUNTIME_VOLUME_PERCENT:
             raise IntegrationError("invalid_volume", "O ganho do DubSync deve ficar entre mudo e +30 dB.")
         volume_percent = round(volume_percent, 6)
+        mix_mode = str(body.get("mix_mode") or "manual")
+        if mix_mode not in {"manual", "auto"}:
+            raise IntegrationError("invalid_mix_mode", "O modo de mistura deve ser manual ou automático.")
+        mix_balance = float(body.get("mix_balance", 100))
+        if not math.isfinite(mix_balance) or not 0 <= mix_balance <= 100:
+            raise IntegrationError("invalid_mix_balance", "A mistura deve ficar entre 0 (só original) e 100 (só dublagem).")
+        mix_balance = round(mix_balance, 2)
         now = _now()
         volume_runtime_status = "not_deployed"
         with self.store.Session.begin() as db:
@@ -462,7 +507,7 @@ class IntegrationService:
                 ).order_by(GameBuild.created_at.desc()))
             settings = {"format": audio_format, "sample_rate": 24000, "channels": 1,
                         "bitrate_kbps": bitrate, "converter_policy": "ffmpeg-controlled-v1",
-                        "volume_percent": volume_percent}
+                        "volume_percent": volume_percent, "mix_mode": mix_mode, "mix_balance": mix_balance}
             if profile is None:
                 profile = GameProfile(
                     game_profile_id=_id("GPR"), project_id=project_id,
@@ -475,7 +520,7 @@ class IntegrationService:
             else:
                 previous_audio_settings = {
                     key: value for key, value in (profile.audio_profile_json or {}).items()
-                    if key != "volume_percent"
+                    if key not in RUNTIME_ONLY_AUDIO_KEYS
                 }
                 previous_signature = (
                     profile.language, profile.game_build_id, profile.engine,
@@ -493,7 +538,7 @@ class IntegrationService:
                 current_signature = (
                     language, build.game_build_id if build else None, engine,
                     executable, install_root,
-                    {key: value for key, value in settings.items() if key != "volume_percent"},
+                    {key: value for key, value in settings.items() if key not in RUNTIME_ONLY_AUDIO_KEYS},
                 )
                 if previous_signature != current_signature:
                     db.query(RuntimePackage).filter(
@@ -501,7 +546,8 @@ class IntegrationService:
                         RuntimePackage.status == "ready",
                     ).update({RuntimePackage.status: "stale"})
             profile_id = profile.game_profile_id
-        volume_runtime_status = self._write_runtime_volume(install_root, volume_percent)
+        volume_runtime_status = self._write_runtime_volume(install_root, volume_percent,
+                                                           {"mix_mode": mix_mode, "mix_balance": mix_balance})
         result = self.profile(project_id)
         result["volume_runtime_status"] = volume_runtime_status
         return result
@@ -1223,7 +1269,7 @@ class IntegrationService:
             return {"status": "deployment_failed", "detail": f"{type(error).__name__}: {error}"[:240]}
 
     @staticmethod
-    def _write_runtime_volume(install_root: str | None, volume_percent: float) -> str:
+    def _write_runtime_volume(install_root: str | None, volume_percent: float, mix: dict | None = None) -> str:
         """Persist the DubSync channel gain beside the active package without rebuilding it."""
         if not install_root:
             return "game_folder_not_configured"
@@ -1239,6 +1285,12 @@ class IntegrationService:
             if not isinstance(directory, str) or not directory or Path(directory).name != directory:
                 return "deployment_status_unavailable"
             data["volume_percent"] = round(max(0.0, min(MAX_RUNTIME_VOLUME_PERCENT, float(volume_percent))), 6)
+            if mix:
+                # Balance between the game's original voice and the dub (0 = only original, 100 = only dub).
+                balance = float(mix.get("mix_balance", 100))
+                data["mix_mode"] = mix.get("mix_mode", "manual")
+                data["dub_voice_percent"] = round(balance, 2)
+                data["original_voice_percent"] = round(100 - balance, 2)
             temporary = plugin_root / f".active-package.{uuid.uuid4().hex}.tmp"
             temporary.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
             temporary.replace(pointer)
@@ -1259,6 +1311,57 @@ class IntegrationService:
                     "active": data.get("directory") == package_id}
         except (OSError, ValueError, json.JSONDecodeError):
             return {"status": "deployment_status_unavailable"}
+
+    @staticmethod
+    def _active_package_id(install_root: str | None) -> str | None:
+        if not install_root:
+            return None
+        pointer = Path(install_root) / "BepInEx" / "plugins" / "DubSync.ReplacedProbe" / "active-package.json"
+        try:
+            data = json.loads(pointer.read_text(encoding="utf-8-sig"))
+            value = data.get("directory") if isinstance(data, dict) else None
+            return value if isinstance(value, str) and re.fullmatch(r"PKG_[A-Za-z0-9_-]{1,44}", value) else None
+        except (OSError, ValueError, json.JSONDecodeError):
+            return None
+
+    def _prune_auto_package_history(self, game_profile_id: str, install_root: str | None) -> None:
+        """Keep the live package, two recent builds, test references and named releases."""
+        active_id = self._active_package_id(install_root)
+        paths_to_remove: list[str] = []
+        with self.store.Session.begin() as db:
+            rows = db.scalars(select(RuntimePackage).where(
+                RuntimePackage.game_profile_id == game_profile_id,
+            ).order_by(RuntimePackage.created_at.desc(), RuntimePackage.package_id.desc())).all()
+            test_ids = set(db.scalars(select(RuntimeTestRun.package_id).where(
+                RuntimeTestRun.game_profile_id == game_profile_id,
+                RuntimeTestRun.package_id.is_not(None),
+            )).all())
+            latest_auto_ids = set()
+            for row in rows:
+                if row.package_version.lower().startswith("auto-") and len(latest_auto_ids) < 2:
+                    latest_auto_ids.add(row.package_id)
+            protected_ids = latest_auto_ids | test_ids
+            if active_id:
+                protected_ids.add(active_id)
+            for row in rows:
+                if not row.package_version.lower().startswith("auto-") or row.package_id in protected_ids:
+                    continue
+                if row.status == "ready":
+                    row.status = "stale"
+                paths_to_remove.append(row.package_path)
+
+        for relative in paths_to_remove:
+            try:
+                archive = data_path(self.data_root, relative)
+                if archive.suffix.lower() != ".zip" or archive.parent.name.lower() != "runtime":
+                    continue
+                if archive.is_file() and not archive.is_symlink():
+                    archive.unlink(missing_ok=True)
+                extracted = archive.with_suffix("")
+                if extracted.is_dir() and not extracted.is_symlink():
+                    shutil.rmtree(extracted, ignore_errors=True)
+            except (OSError, ValueError):
+                continue
 
     def _convert(self, source: Path, destination: Path, profile: dict, ffmpeg_version: str) -> None:
         audio = profile.get("audio_profile_json") or {}
@@ -1491,6 +1594,11 @@ class IntegrationService:
             ))
         deployment = self._deploy_runtime_package(package_dir, profile.get("install_root"), package_id,
             (profile.get("audio_profile_json") or {}).get("volume_percent", 100))
+        if deployment.get("status") == "deployed":
+            # The database and download route retain the ZIP; after deployment the
+            # extracted build tree is only a duplicate of that archive.
+            shutil.rmtree(package_dir, ignore_errors=True)
+        self._prune_auto_package_history(profile["game_profile_id"], profile.get("install_root"))
         package_take_ids = {item["occurrence_id"]: item["approved_take_id"] for item in eligible}
         if deployment.get("status") == "deployed":
             self._mark_package_takes_ready(project_id, package_take_ids)
