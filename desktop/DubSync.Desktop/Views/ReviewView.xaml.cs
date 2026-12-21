@@ -5,6 +5,7 @@ using System.Runtime.CompilerServices;
 using System.Text.Json;
 using System.Windows;
 using System.Windows.Controls;
+using System.Windows.Input;
 using System.Windows.Media.Imaging;
 using DubSync.Desktop.Models;
 using DubSync.Desktop.Services;
@@ -92,10 +93,16 @@ public partial class ReviewView : UserControl, INotifyPropertyChanged
         var status = (StatusFilter.SelectedItem as ComboBoxItem)?.Tag as string ?? "all";
         var events = await _api.GetEventsAsync(sessionId, status);
         var selectedId = preferredEventId ?? SelectedEvent?.EventId;
+        var checkedIds = _allEvents.Where(item => item.IsChecked).Select(item => item.EventId).ToHashSet();
         _allEvents.Clear();
-        foreach (var item in events.OrderBy(item => item.StartTime).ThenBy(item => item.Sequence)) _allEvents.Add(item);
+        foreach (var item in events.OrderBy(item => item.StartTime).ThenBy(item => item.Sequence))
+        {
+            item.IsChecked = checkedIds.Contains(item.EventId);
+            _allEvents.Add(item);
+        }
         ApplySearchFilter();
         CountText.Text = $"{_visibleEvents.Count:N0} de {_allEvents.Count:N0} falas";
+        UpdateBulkBar();
         EventsGrid.SelectedItem = _visibleEvents.FirstOrDefault(item => item.EventId == selectedId);
         if (EventsGrid.SelectedItem is null && _visibleEvents.Count > 0)
             EventsGrid.SelectedItem = _visibleEvents[0];
@@ -120,6 +127,7 @@ public partial class ReviewView : UserControl, INotifyPropertyChanged
         var selectedId = SelectedEvent?.EventId;
         ApplySearchFilter();
         CountText.Text = $"{_visibleEvents.Count:N0} de {_allEvents.Count:N0} falas";
+        UpdateBulkBar();
         EventsGrid.SelectedItem = _visibleEvents.FirstOrDefault(item => item.EventId == selectedId)
             ?? _visibleEvents.FirstOrDefault();
         SelectedEvent = EventsGrid.SelectedItem as ReviewEvent;
@@ -152,6 +160,7 @@ public partial class ReviewView : UserControl, INotifyPropertyChanged
         CorrectedTextBox.IsEnabled = CharacterInput.IsEnabled = EmotionInput.IsEnabled =
             StartTimeInput.IsEnabled = EndTimeInput.IsEnabled = enabled;
         RetryOcrButton.IsEnabled = enabled;
+        ReopenButton.IsEnabled = item is not null && item.ReviewStatus != "pending";
         if (item is null)
         {
             SelectedEventLabel.Text = "Selecione uma ocorrência";
@@ -224,6 +233,119 @@ public partial class ReviewView : UserControl, INotifyPropertyChanged
     private async void SaveCorrection_Click(object sender, RoutedEventArgs e) => await SaveSelectedAsync("correct");
     private async void Accept_Click(object sender, RoutedEventArgs e) => await SaveSelectedAsync("accept");
     private async void Discard_Click(object sender, RoutedEventArgs e) => await SaveSelectedAsync("discard");
+
+    private async void Reopen_Click(object sender, RoutedEventArgs e)
+    {
+        var item = SelectedEvent;
+        if (item is null || _saving) return;
+        await RunBulkAsync("api/events/bulk-reopen", [item.EventId],
+            _ => "Revisão removida: a fala voltou para Pendente.", item.EventId);
+    }
+
+    // ---- Bulk review (checkboxes) ----
+
+    private int _lastCheckedIndex = -1;
+
+    private void RowCheck_Click(object sender, RoutedEventArgs e)
+    {
+        if (sender is not CheckBox { DataContext: ReviewEvent item } box) return;
+        var index = _visibleEvents.IndexOf(item);
+        if (Keyboard.Modifiers.HasFlag(ModifierKeys.Shift) && _lastCheckedIndex >= 0 && index >= 0)
+        {
+            var value = box.IsChecked == true;
+            var (from, to) = index < _lastCheckedIndex ? (index, _lastCheckedIndex) : (_lastCheckedIndex, index);
+            for (var position = from; position <= to && position < _visibleEvents.Count; position++)
+                _visibleEvents[position].IsChecked = value;
+        }
+        _lastCheckedIndex = index;
+        UpdateBulkBar();
+    }
+
+    private void CheckAll_Click(object sender, RoutedEventArgs e)
+    {
+        var value = CheckAllBox.IsChecked == true;
+        foreach (var item in _visibleEvents) item.IsChecked = value;
+        _lastCheckedIndex = -1;
+        UpdateBulkBar();
+    }
+
+    private void UpdateBulkBar()
+    {
+        var checkedItems = _allEvents.Where(item => item.IsChecked).ToList();
+        var visibleChecked = _visibleEvents.Count(item => item.IsChecked);
+        CheckAllBox.IsChecked = _visibleEvents.Count == 0 || visibleChecked == 0 ? false
+            : visibleChecked == _visibleEvents.Count ? true : null;
+        var hidden = checkedItems.Count - visibleChecked;
+        CheckedCountText.Text = checkedItems.Count == 0
+            ? "Nenhuma fala marcada"
+            : $"{checkedItems.Count:N0} {(checkedItems.Count == 1 ? "fala marcada" : "falas marcadas")}" +
+              (hidden > 0 ? $" ({hidden:N0} fora do filtro atual)" : "");
+        AcceptCheckedButton.IsEnabled = checkedItems.Count > 0 && !_saving;
+        ReopenCheckedButton.IsEnabled = checkedItems.Any(item => item.ReviewStatus != "pending") && !_saving;
+        var pending = _visibleEvents.Count(item => item.ReviewStatus == "pending");
+        AcceptAllButton.IsEnabled = pending > 0 && !_saving;
+        AcceptAllButton.Content = pending > 0 ? $"✓✓ Revisar tudo ({pending:N0})…" : "✓✓ Revisar tudo…";
+    }
+
+    private async void AcceptChecked_Click(object sender, RoutedEventArgs e)
+    {
+        var ids = _allEvents.Where(item => item.IsChecked).Select(item => item.EventId).ToList();
+        if (ids.Count == 0) return;
+        await RunBulkAsync("api/events/bulk-accept", ids,
+            count => $"{count:N0} {(count == 1 ? "fala salva" : "falas salvas")} como revisada{(count == 1 ? "" : "s")}.",
+            clearChecks: true);
+    }
+
+    private async void ReopenChecked_Click(object sender, RoutedEventArgs e)
+    {
+        var ids = _allEvents.Where(item => item.IsChecked && item.ReviewStatus != "pending")
+            .Select(item => item.EventId).ToList();
+        if (ids.Count == 0) return;
+        await RunBulkAsync("api/events/bulk-reopen", ids,
+            count => $"Revisão removida de {count:N0} {(count == 1 ? "fala" : "falas")}; voltaram para Pendente.",
+            clearChecks: true);
+    }
+
+    private async void AcceptAll_Click(object sender, RoutedEventArgs e)
+    {
+        var ids = _visibleEvents.Where(item => item.ReviewStatus == "pending").Select(item => item.EventId).ToList();
+        if (ids.Count == 0) return;
+        var filtered = _visibleEvents.Count < _allEvents.Count || StatusFilter.SelectedIndex > 0 || SessionFilter.SelectedIndex > 0;
+        var scope = filtered ? "da lista filtrada atual" : "do projeto";
+        var message = $"Marcar como revisadas todas as {ids.Count:N0} falas pendentes {scope}?" + Environment.NewLine + Environment.NewLine +
+                      "Falas já corrigidas ou descartadas não mudam. Para desfazer, marque as falas e use 'Voltar para pendente'.";
+        if (MessageBox.Show(Window.GetWindow(this), message, "Revisar tudo", MessageBoxButton.YesNo,
+                MessageBoxImage.Question, MessageBoxResult.No) != MessageBoxResult.Yes) return;
+        await RunBulkAsync("api/events/bulk-accept", ids,
+            count => $"{count:N0} falas pendentes salvas como revisadas.", clearChecks: true);
+    }
+
+    private async Task RunBulkAsync(string route, IReadOnlyList<string> ids, Func<int, string> successMessage,
+        string? preferredEventId = null, bool clearChecks = false)
+    {
+        if (_saving) return;
+        _saving = true;
+        SetEditorEnabled(false);
+        UpdateBulkBar();
+        try
+        {
+            // The API accepts up to 5000 ids per call.
+            foreach (var chunk in ids.Chunk(4000))
+                await _api.PostAsync(route, new { event_ids = chunk });
+            if (clearChecks)
+                foreach (var item in _allEvents) item.IsChecked = false;
+            _lastCheckedIndex = -1;
+            await LoadEventsAsync(preferredEventId);
+            SetMessage(successMessage(ids.Count), false);
+        }
+        catch (Exception exception) { SetMessage(exception.Message, true); }
+        finally
+        {
+            _saving = false;
+            SetEditorEnabled(SelectedEvent is not null);
+            UpdateBulkBar();
+        }
+    }
 
     private async void RetryOcr_Click(object sender, RoutedEventArgs e)
     {
@@ -342,6 +464,7 @@ public partial class ReviewView : UserControl, INotifyPropertyChanged
     {
         var item = SelectedEvent;
         if (_saving || item is null) return;
+        var permanentDiscard = false;
         object changes = new { };
         if (action != "discard")
         {
@@ -377,14 +500,44 @@ public partial class ReviewView : UserControl, INotifyPropertyChanged
             changes = values;
         }
 
+        if (action == "discard")
+        {
+            try
+            {
+                var settings = await _api.GetJsonAsync("api/settings");
+                var review = settings.TryGetProperty("review", out var section) && section.ValueKind == JsonValueKind.Object
+                    ? section : default;
+                permanentDiscard = ReadJsonBoolean(review, "permanent_discard", false);
+                var confirm = ReadJsonBoolean(review, "confirm_dialogue_removal", true);
+                if (confirm)
+                {
+                    var consequence = permanentDiscard
+                        ? "O diálogo será apagado definitivamente do projeto."
+                        : "O diálogo continuará disponível no filtro Descartados.";
+                    if (MessageBox.Show(Window.GetWindow(this), $"Deseja {(permanentDiscard ? "excluir definitivamente" : "descartar da revisão")} esta fala?\n\n{consequence}",
+                            permanentDiscard ? "Excluir diálogo" : "Descartar diálogo", MessageBoxButton.YesNo,
+                            permanentDiscard ? MessageBoxImage.Warning : MessageBoxImage.Question) != MessageBoxResult.Yes) return;
+                }
+            }
+            catch (Exception exception)
+            {
+                SetMessage($"Não foi possível ler as opções de remoção: {exception.Message}", true);
+                return;
+            }
+        }
+
         _saving = true;
         SetEditorEnabled(false);
         try
         {
-            await _api.ReviewEventAsync(item.EventId, action, changes);
+            if (action == "discard" && permanentDiscard)
+                await _api.DeleteEventAsync(item.EventId);
+            else
+                await _api.ReviewEventAsync(item.EventId, action, changes);
             SetMessage(action switch
             {
                 "accept" => "Fala confirmada no projeto.",
+                "discard" when permanentDiscard => "Fala excluída definitivamente do projeto.",
                 "discard" => "Fala descartada sem apagar o registro permanentemente.",
                 _ => "Correção salva e sincronizada com as ocorrências do projeto."
             }, false);
@@ -413,6 +566,10 @@ public partial class ReviewView : UserControl, INotifyPropertyChanged
     private static bool TryReadNumber(string text, out double value) =>
         double.TryParse(text, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.CurrentCulture, out value)
         || double.TryParse(text, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out value);
+
+    private static bool ReadJsonBoolean(JsonElement element, string property, bool fallback) =>
+        element.ValueKind == JsonValueKind.Object && element.TryGetProperty(property, out var value) &&
+        value.ValueKind is JsonValueKind.True or JsonValueKind.False ? value.GetBoolean() : fallback;
 
     private static string FormatTime(double seconds)
     {

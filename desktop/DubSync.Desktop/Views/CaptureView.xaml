@@ -1,109 +1,228 @@
 <UserControl x:Class="DubSync.Desktop.Views.CaptureView"
              xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
              xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:avalonDock="https://github.com/Dirkster99/AvalonDock"
+             xmlns:themes="clr-namespace:AvalonDock.Themes;assembly=AvalonDock.Themes.Arc"
+             xmlns:local="clr-namespace:DubSync.Desktop.Views"
+             xmlns:webview="clr-namespace:Microsoft.Web.WebView2.Wpf;assembly=Microsoft.Web.WebView2.Wpf"
              Background="Transparent" Loaded="View_Loaded" Unloaded="View_Unloaded">
-    <Grid Margin="22,18,22,20">
-        <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/><RowDefinition Height="*"/></Grid.RowDefinitions>
-        <Grid Margin="0,0,0,14">
-            <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
-            <StackPanel>
-                <TextBlock Text="FASE 1 · CAPTURA" FontSize="10" FontWeight="Bold" Foreground="{StaticResource TealBrush}" />
-                <TextBlock Text="Captura" FontSize="27" FontWeight="Bold" Margin="0,4,0,2" />
-                <TextBlock Text="{Binding ProjectLabel}" FontSize="12" Foreground="{StaticResource MutedBrush}" />
-            </StackPanel>
-            <Border Grid.Column="1" Background="#12263A" BorderBrush="{StaticResource BorderBrushSoft}" BorderThickness="1" CornerRadius="10" Padding="9,7" VerticalAlignment="Center">
-                <StackPanel Orientation="Horizontal">
-                    <Button Content="Abrir captura clássica" Click="LegacyCapture_Click" Padding="9,5" Margin="0,0,10,0" ToolTip="Abre o workspace web legado para recursos ainda em migração." />
-                    <Ellipse Width="8" Height="8" Fill="{StaticResource TealBrush}" VerticalAlignment="Center" Margin="0,0,7,0"/>
-                    <TextBlock Text="Sessões preservadas" FontSize="10" Foreground="{StaticResource MutedBrush}" VerticalAlignment="Center" />
-                </StackPanel>
-            </Border>
-        </Grid>
-
-        <StackPanel Grid.Row="1" Orientation="Horizontal" Margin="0,0,0,14">
-            <Button x:Name="VideoModeButton" Content="▣  Captura por vídeo" Style="{StaticResource PrimaryButton}" Margin="0,0,8,0" Click="VideoMode_Click" />
-            <Button x:Name="RealModeButton" Content="◎  Captura Real" Click="RealMode_Click" />
-            <TextBlock Text="Jogo ao vivo · overlay e revisão sem espelhar a tela" Foreground="{StaticResource MutedBrush}" FontSize="11" VerticalAlignment="Center" Margin="13,0,0,0" />
-        </StackPanel>
-
-        <Grid Grid.Row="2" x:Name="VideoPanel">
-            <Grid.ColumnDefinitions><ColumnDefinition Width="365"/><ColumnDefinition Width="16"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
-            <ScrollViewer Grid.Column="0" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
+    <UserControl.Resources>
+        <local:HexColorBrushConverter x:Key="HexColorBrushConverter" />
+        <ControlTemplate x:Key="CaptureTimelineEventHitTargetTemplate" TargetType="{x:Type Thumb}">
+            <Grid Background="Transparent">
+                <Border x:Name="TimelineStartGrip" Width="7" Height="13" CornerRadius="2"
+                        Background="#EAF6FF" HorizontalAlignment="Left" VerticalAlignment="Center" Opacity="0" />
+                <Border x:Name="TimelineEndGrip" Width="7" Height="13" CornerRadius="2"
+                        Background="#EAF6FF" HorizontalAlignment="Right" VerticalAlignment="Center" Opacity="0" />
+            </Grid>
+            <ControlTemplate.Triggers>
+                <Trigger Property="IsMouseOver" Value="True">
+                    <Setter TargetName="TimelineStartGrip" Property="Opacity" Value="0.95" />
+                    <Setter TargetName="TimelineEndGrip" Property="Opacity" Value="0.95" />
+                </Trigger>
+            </ControlTemplate.Triggers>
+        </ControlTemplate>
+        <ControlTemplate x:Key="CaptureTimelineResizeGripTemplate" TargetType="{x:Type Thumb}">
+            <Border x:Name="ResizeGrip" CornerRadius="2" Background="#EAF6FF" Opacity="0.15" />
+            <ControlTemplate.Triggers>
+                <Trigger Property="IsMouseOver" Value="True">
+                    <Setter TargetName="ResizeGrip" Property="Opacity" Value="0.95" />
+                </Trigger>
+                <Trigger Property="IsDragging" Value="True">
+                    <Setter TargetName="ResizeGrip" Property="Opacity" Value="0.95" />
+                </Trigger>
+            </ControlTemplate.Triggers>
+        </ControlTemplate>
+        <Style x:Key="CaptureEventGridScrollBarStyle" TargetType="ScrollBar">
+            <Setter Property="Background" Value="#0C1523" />
+            <Setter Property="Foreground" Value="#426D93" />
+            <Setter Property="BorderThickness" Value="0" />
+            <Setter Property="Margin" Value="0" />
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="ScrollBar">
+                        <Grid Background="{TemplateBinding Background}">
+                            <Track x:Name="PART_Track" Orientation="{TemplateBinding Orientation}"
+                                   Minimum="{TemplateBinding Minimum}" Maximum="{TemplateBinding Maximum}"
+                                   Value="{TemplateBinding Value}" ViewportSize="{TemplateBinding ViewportSize}"
+                                   IsDirectionReversed="True">
+                                <Track.DecreaseRepeatButton>
+                                    <RepeatButton x:Name="DecreaseRepeatButton" Command="{x:Static ScrollBar.LineUpCommand}"
+                                                  Background="Transparent" BorderThickness="0" Opacity="0"
+                                                  Focusable="False" IsTabStop="False" />
+                                </Track.DecreaseRepeatButton>
+                                <Track.Thumb>
+                                    <Thumb x:Name="PART_Thumb" Background="#426D93" MinWidth="7" MinHeight="7">
+                                        <Thumb.Template>
+                                            <ControlTemplate TargetType="Thumb">
+                                                <Border x:Name="ThumbBody" Background="{TemplateBinding Background}" CornerRadius="4" />
+                                                <ControlTemplate.Triggers>
+                                                    <Trigger Property="IsMouseOver" Value="True">
+                                                        <Setter TargetName="ThumbBody" Property="Background" Value="#8CCBFF" />
+                                                    </Trigger>
+                                                </ControlTemplate.Triggers>
+                                            </ControlTemplate>
+                                        </Thumb.Template>
+                                    </Thumb>
+                                </Track.Thumb>
+                                <Track.IncreaseRepeatButton>
+                                    <RepeatButton x:Name="IncreaseRepeatButton" Command="{x:Static ScrollBar.LineDownCommand}"
+                                                  Background="Transparent" BorderThickness="0" Opacity="0"
+                                                  Focusable="False" IsTabStop="False" />
+                                </Track.IncreaseRepeatButton>
+                            </Track>
+                        </Grid>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="Orientation" Value="Vertical">
+                                <Setter Property="Width" Value="7" />
+                                <Setter TargetName="PART_Track" Property="IsDirectionReversed" Value="True" />
+                            </Trigger>
+                            <Trigger Property="Orientation" Value="Horizontal">
+                                <Setter Property="Height" Value="7" />
+                                <Setter TargetName="PART_Track" Property="IsDirectionReversed" Value="False" />
+                                <Setter TargetName="DecreaseRepeatButton" Property="Command" Value="{x:Static ScrollBar.LineLeftCommand}" />
+                                <Setter TargetName="IncreaseRepeatButton" Property="Command" Value="{x:Static ScrollBar.LineRightCommand}" />
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+        <Style x:Key="CaptureCompactTextBox" TargetType="TextBox">
+            <Setter Property="Foreground" Value="{StaticResource TextBrush}" />
+            <Setter Property="Background" Value="Transparent" />
+            <Setter Property="BorderThickness" Value="0" />
+            <Setter Property="Padding" Value="6,2" />
+            <Setter Property="FontSize" Value="10" />
+            <Setter Property="MinHeight" Value="25" />
+            <Setter Property="MaxHeight" Value="27" />
+            <Setter Property="VerticalContentAlignment" Value="Center" />
+        </Style>
+    </UserControl.Resources>
+    <Grid Margin="22,0,22,10">
+        <avalonDock:DockingManager x:Name="VideoPanel" Background="{StaticResource CanvasBrush}" AllowDetachedWindows="True">
+            <avalonDock:DockingManager.Theme><themes:ArcDarkTheme /></avalonDock:DockingManager.Theme>
+            <avalonDock:LayoutRoot>
+                <avalonDock:LayoutPanel Orientation="Horizontal">
+                    <avalonDock:LayoutPanel Orientation="Vertical" DockWidth="365">
+                    <avalonDock:LayoutAnchorablePane DockHeight="2*">
+                        <avalonDock:LayoutAnchorable Title="Fonte do vídeo" ContentId="capture-video-source" CanClose="True" CanHide="True" CanFloat="True" CanAutoHide="True">
+            <ScrollViewer x:Name="VideoSourcePanelContent" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
                 <StackPanel>
-                    <Border Background="{StaticResource SurfaceBrush}" BorderBrush="{StaticResource BorderBrushSoft}" BorderThickness="1" CornerRadius="12" Padding="16" Margin="0,0,0,11">
+                    <Border Background="#101B2A" BorderBrush="#263A52" BorderThickness="1" CornerRadius="9" Padding="8" Margin="0,0,0,7">
                         <StackPanel>
-                            <TextBlock Text="FONTE DO VÍDEO" FontSize="10" FontWeight="Bold" Foreground="{StaticResource MutedBrush}" Margin="0,0,0,10" />
-                            <StackPanel Orientation="Horizontal" Margin="0,0,0,10">
-                                <Button x:Name="LocalSourceModeButton" Content="Arquivo local" Style="{StaticResource PrimaryButton}" Padding="11,6" Margin="0,0,7,0" Click="LocalSourceMode_Click" />
-                                <Button x:Name="YoutubeSourceModeButton" Content="YouTube" Padding="11,6" Click="YoutubeSourceMode_Click" />
+                            <TextBlock Text="FONTE DO VÍDEO" FontSize="9" FontWeight="Bold" Foreground="{StaticResource TealBrush}" Margin="0,0,0,6" />
+                            <StackPanel Orientation="Horizontal" Margin="0,0,0,7">
+                                <Button x:Name="LocalSourceModeButton" Content="Arquivo local" Style="{StaticResource PrimaryButton}" Padding="9,4" FontSize="10" MinHeight="27" MaxHeight="29" Margin="0,0,5,0" Click="LocalSourceMode_Click" />
+                                <Button x:Name="YoutubeSourceModeButton" Content="YouTube" Padding="9,4" FontSize="10" MinHeight="27" MaxHeight="29" Click="YoutubeSourceMode_Click" />
                             </StackPanel>
                             <StackPanel x:Name="LocalSourcePanel">
-                                <TextBlock Text="Caminho do arquivo" FontSize="11" FontWeight="SemiBold" />
-                                <Grid Margin="0,5,0,0">
+                                <TextBlock Text="Caminho do arquivo" FontSize="9" Foreground="{StaticResource MutedBrush}" />
+                                <Grid Margin="0,3,0,0">
                                     <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
-                                    <TextBox x:Name="FilePathInput" FontSize="11" Padding="8,7" VerticalContentAlignment="Center" ToolTip="Caminho local do vídeo" TextChanged="FilePathInput_TextChanged" />
-                                    <Button Grid.Column="1" Content="Procurar…" Padding="10,7" Margin="7,0,0,0" Click="ChooseFile_Click" />
+                                    <Border Background="#0B1421" BorderBrush="#344660" BorderThickness="1" CornerRadius="5"><TextBox x:Name="FilePathInput" Style="{StaticResource CaptureCompactTextBox}" ToolTip="Caminho local do vídeo" TextChanged="FilePathInput_TextChanged" /></Border>
+                                    <Button Grid.Column="1" Content="Procurar…" Padding="8,4" FontSize="9" MinHeight="27" MaxHeight="29" Margin="5,0,0,0" Click="ChooseFile_Click" />
                                 </Grid>
                             </StackPanel>
                             <StackPanel x:Name="YoutubeSourcePanel" Visibility="Collapsed">
-                                <TextBlock Text="Link do vídeo" FontSize="11" FontWeight="SemiBold" />
-                                <TextBox x:Name="YoutubeUrlInput" Margin="0,5,0,0" Padding="8,7" FontSize="11" ToolTip="Cole a URL do vídeo do YouTube" />
-                                <StackPanel Orientation="Horizontal" Margin="0,8,0,0">
-                                    <Button x:Name="PrepareYoutubeButton" Content="↓  Preparar vídeo do YouTube" Click="PrepareYoutube_Click" Style="{StaticResource PrimaryButton}" Padding="11,7" />
-                                    <Button x:Name="StopYoutubeButton" Content="■  Encerrar sessão" Click="StopYoutube_Click" Padding="11,7" Margin="7,0,0,0" IsEnabled="False" />
+                                <TextBlock Text="Link do vídeo" FontSize="9" Foreground="{StaticResource MutedBrush}" />
+                                <Border Background="#0B1421" BorderBrush="#344660" BorderThickness="1" CornerRadius="5" Margin="0,3,0,0"><TextBox x:Name="YoutubeUrlInput" Style="{StaticResource CaptureCompactTextBox}" ToolTip="Cole a URL do vídeo do YouTube" /></Border>
+                                <TextBlock Text="Login do YouTube (opcional)" FontSize="9" Foreground="{StaticResource MutedBrush}" Margin="0,6,0,0" />
+                                <ComboBox x:Name="YoutubeCookiesBrowserComboBox" SelectedIndex="0" SelectedValuePath="Tag" MinHeight="27" MaxHeight="29" FontSize="10" Padding="6,2" Margin="0,3,0,0" ToolTip="Escolha o navegador onde você já entrou no YouTube. A autenticação é lida localmente e não é salva pelo DubSync.">
+                                    <ComboBoxItem Content="Sem autenticação" Tag="none" />
+                                    <ComboBoxItem Content="Microsoft Edge" Tag="edge" />
+                                    <ComboBoxItem Content="Google Chrome" Tag="chrome" />
+                                    <ComboBoxItem Content="Firefox" Tag="firefox" />
+                                </ComboBox>
+                                <TextBlock Text="Chrome/Edge podem bloquear os cookies no Windows. Abra o Firefox, entre no YouTube e verifique o acesso antes de preparar o vídeo. Sua senha e cookies não são salvos pelo DubSync." FontSize="9" Foreground="{StaticResource MutedBrush}" TextWrapping="Wrap" Margin="1,3,1,0" />
+                                <StackPanel Orientation="Horizontal" Margin="0,6,0,0">
+                                    <Button x:Name="OpenYoutubeFirefoxButton" Content="Abrir YouTube no Firefox" Click="OpenYoutubeFirefox_Click" Padding="8,4" FontSize="9" MinHeight="27" ToolTip="Abre o YouTube no Firefox para você entrar na sua conta. Depois clique em Verificar acesso." />
+                                    <Button x:Name="CheckYoutubeAuthButton" Content="Verificar acesso" Click="CheckYoutubeAuth_Click" Padding="8,4" FontSize="9" MinHeight="27" Margin="5,0,0,0" ToolTip="Verifica se o navegador selecionado tem cookies de autenticação, sem mostrar ou salvar os valores." />
                                 </StackPanel>
-                                <TextBlock x:Name="YoutubeSourceStatusText" Text="O vídeo será salvo na biblioteca local e poderá ser reutilizado em outros blocos." FontSize="10" Foreground="{StaticResource MutedBrush}" TextWrapping="Wrap" Margin="0,7,0,0" />
+                                <TextBlock x:Name="YoutubeAuthStatusText" Visibility="Collapsed" FontSize="9" Foreground="{StaticResource MutedBrush}" TextWrapping="Wrap" Margin="1,4,1,0" />
+                                <StackPanel Orientation="Horizontal" Margin="0,6,0,0">
+                                    <Button x:Name="PrepareYoutubeButton" Content="↓  Preparar vídeo do YouTube" Click="PrepareYoutube_Click" Style="{StaticResource PrimaryButton}" Padding="9,5" FontSize="10" MinHeight="29" />
+                                    <Button x:Name="StopYoutubeButton" Content="■  Encerrar sessão" Click="StopYoutube_Click" Padding="9,5" FontSize="10" MinHeight="29" Margin="5,0,0,0" IsEnabled="False" />
+                                </StackPanel>
+                                <TextBlock x:Name="YoutubeSourceStatusText" Text="O vídeo será salvo na biblioteca local e poderá ser reutilizado em outros blocos." FontSize="9" Foreground="{StaticResource MutedBrush}" TextWrapping="Wrap" Margin="0,5,0,0" />
                             </StackPanel>
+                            <TextBlock Text="Vídeos analisados neste projeto" FontSize="9" Foreground="{StaticResource MutedBrush}" Margin="0,8,0,0" />
+                            <Grid Margin="0,3,0,0">
+                                <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+                                <ComboBox x:Name="ProjectVideoSelector" DisplayMemberPath="Label" SelectionChanged="ProjectVideoSelector_SelectionChanged" MinHeight="27" MaxHeight="29" FontSize="10" Padding="6,2" ToolTip="Selecione um vídeo para carregar a sessão em andamento ou o bloco mais recente. Os outros vídeos e blocos continuam salvos no projeto." />
+                                <Button x:Name="DeleteProjectVideoButton" Grid.Column="1" Content="🗑" Click="DeleteProjectVideo_Click" Margin="5,0,0,0" Width="30" MinHeight="27" FontSize="13" IsEnabled="False" ToolTip="Excluir a parte selecionada e seus dados após confirmação." />
+                            </Grid>
+                            <Button x:Name="AddProjectVideoButton" Content="＋  Adicionar vídeo / continuação" Click="AddProjectVideo_Click" Padding="8,4" FontSize="9" MinHeight="27" Margin="0,5,0,0" ToolTip="Adicione uma parte ao projeto usando a fonte local ou URL do YouTube selecionada acima." />
+                            <TextBlock x:Name="ProjectVideoHintText" Text="Vídeos e sessões anteriores aparecerão aqui." FontSize="8" Foreground="{StaticResource MutedBrush}" TextWrapping="Wrap" Margin="2,3,2,0" />
                             <Grid>
                                 <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="12"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
-                                <StackPanel><TextBlock Text="Início (s)" FontSize="11" FontWeight="SemiBold"/><TextBox x:Name="StartInput" Text="0" Margin="0,4,0,0"/></StackPanel>
-                                <StackPanel Grid.Column="2"><TextBlock Text="Tamanho do bloco (min)" FontSize="11" FontWeight="SemiBold"/><TextBox x:Name="BlockMinutesInput" Text="20" Margin="0,4,0,0"/></StackPanel>
+                                <StackPanel><TextBlock Text="Início (s)" FontSize="9" Foreground="{StaticResource MutedBrush}"/><Border Background="#0B1421" BorderBrush="#344660" BorderThickness="1" CornerRadius="5" Margin="0,3,0,0"><TextBox x:Name="StartInput" Text="0" Style="{StaticResource CaptureCompactTextBox}" /></Border></StackPanel>
+                                <StackPanel Grid.Column="2"><TextBlock Text="Tempo do bloco (min)" FontSize="9" Foreground="{StaticResource MutedBrush}"/><Border Background="#0B1421" BorderBrush="#344660" BorderThickness="1" CornerRadius="5" Margin="0,3,0,0"><TextBox x:Name="BlockMinutesInput" Text="20" Style="{StaticResource CaptureCompactTextBox}" TextChanged="BlockMinutesInput_TextChanged" /></Border></StackPanel>
                             </Grid>
-                            <Button Content="Usar o tempo atual do player como início" Click="UsePlayhead_Click" HorizontalAlignment="Left" Padding="9,6" Margin="0,8,0,0" />
-                            <TextBlock Text="Idioma das legendas" FontSize="11" FontWeight="SemiBold" Margin="0,11,0,0" />
-                            <TextBox x:Name="LanguageInput" Text="en" Margin="0,4,0,0" />
-                            <TextBlock x:Name="VideoDurationText" Text="Duração do vídeo ainda não consultada." FontSize="10" Foreground="{StaticResource MutedBrush}" Margin="0,8,0,0" TextWrapping="Wrap" />
+                            <Button x:Name="NextBlockButton" Content="▶  Próximo bloco · 00:20:00" Style="{StaticResource PrimaryButton}" Click="NextBlock_Click" Padding="9,5" FontSize="10" MinHeight="30" Margin="0,6,0,0" ToolTip="Analisa a duração informada a partir do fim do bloco selecionado. Os blocos já concluídos são mantidos." IsEnabled="False" />
+                            <Button Content="Usar o tempo atual do player como início" Click="UsePlayhead_Click" HorizontalAlignment="Stretch" Padding="7,4" FontSize="9" MinHeight="27" MaxHeight="29" Margin="0,5,0,0" />
+                            <TextBlock Text="Idioma das legendas" FontSize="9" Foreground="{StaticResource MutedBrush}" Margin="0,8,0,0" />
+                            <Border Background="#0B1421" BorderBrush="#344660" BorderThickness="1" CornerRadius="5" Margin="0,3,0,0"><TextBox x:Name="LanguageInput" Text="en" Style="{StaticResource CaptureCompactTextBox}" /></Border>
+                            <TextBlock x:Name="VideoDurationText" Text="Duração do vídeo ainda não consultada." FontSize="8" Foreground="{StaticResource MutedBrush}" Margin="0,5,0,0" TextWrapping="Wrap" />
                         </StackPanel>
                     </Border>
 
-                    <Border Background="{StaticResource SurfaceBrush}" BorderBrush="{StaticResource BorderBrushSoft}" BorderThickness="1" CornerRadius="12" Padding="16" Margin="0,0,0,11">
-                        <StackPanel>
-                            <Grid><Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
-                                <StackPanel><TextBlock Text="ROI · LEGENDA" FontSize="10" FontWeight="Bold" Foreground="{StaticResource MutedBrush}"/><TextBlock Text="Área percentual dentro do vídeo" FontSize="10" Foreground="{StaticResource MutedBrush}" Margin="0,4,0,0"/></StackPanel>
-                                <TextBlock Grid.Column="1" Text="1 área" FontSize="10" Foreground="{StaticResource TealBrush}" VerticalAlignment="Center" />
-                            </Grid>
-                            <Grid Margin="0,12,0,0">
-                                <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="12"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
-                                <StackPanel><TextBlock Text="X (%)" FontSize="11"/><TextBox x:Name="RoiXInput" Text="8" Margin="0,4,0,0" TextChanged="RoiValues_TextChanged"/></StackPanel>
-                                <StackPanel Grid.Column="2"><TextBlock Text="Y (%)" FontSize="11"/><TextBox x:Name="RoiYInput" Text="63" Margin="0,4,0,0" TextChanged="RoiValues_TextChanged"/></StackPanel>
-                            </Grid>
-                            <Grid Margin="0,9,0,0">
-                                <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="12"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
-                                <StackPanel><TextBlock Text="Largura (%)" FontSize="11"/><TextBox x:Name="RoiWidthInput" Text="84" Margin="0,4,0,0" TextChanged="RoiValues_TextChanged"/></StackPanel>
-                                <StackPanel Grid.Column="2"><TextBlock Text="Altura (%)" FontSize="11"/><TextBox x:Name="RoiHeightInput" Text="32" Margin="0,4,0,0" TextChanged="RoiValues_TextChanged"/></StackPanel>
-                            </Grid>
-                            <TextBlock Text="Também é possível desenhar ou mover a ROI diretamente sobre o vídeo. Os valores acompanham a seleção." FontSize="10" Foreground="{StaticResource MutedBrush}" TextWrapping="Wrap" Margin="0,10,0,0" />
-                        </StackPanel>
-                    </Border>
-
-                    <StackPanel Orientation="Horizontal">
-                        <Button x:Name="PreviewSourceButton" Content="Pré-visualizar frame" Click="Preview_Click" Padding="12,8" Margin="0,0,8,0" />
-                        <Button x:Name="StartCaptureButton" Content="▶  Iniciar bloco" Style="{StaticResource PrimaryButton}" Click="StartCapture_Click" Padding="13,8" />
-                    </StackPanel>
-                    <TextBlock x:Name="ErrorText" Foreground="#FF777E" FontSize="11" TextWrapping="Wrap" Visibility="Collapsed" Margin="2,9,2,0" />
+                    <Grid>
+                        <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="8"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
+                        <Button x:Name="PreviewSourceButton" Content="Pré-visualizar frame" Click="Preview_Click" Padding="8,6" FontSize="10" MinHeight="32" HorizontalAlignment="Stretch" />
+                        <Button x:Name="StartCaptureButton" Grid.Column="2" Content="▶  Iniciar bloco" Style="{StaticResource PrimaryButton}" Click="StartCapture_Click" Padding="8,6" FontSize="10" MinHeight="32" HorizontalAlignment="Stretch" />
+                    </Grid>
+                    <TextBlock x:Name="ErrorText" Foreground="#FF777E" FontSize="9" TextWrapping="Wrap" Visibility="Collapsed" Margin="2,7,2,0" />
                 </StackPanel>
             </ScrollViewer>
-
-            <Grid Grid.Column="2">
-                <Grid.RowDefinitions><RowDefinition Height="1.15*"/><RowDefinition Height="14"/><RowDefinition Height="0.85*"/></Grid.RowDefinitions>
-                <Border Grid.Row="0" Background="#070D16" BorderBrush="{StaticResource BorderBrushSoft}" BorderThickness="1" CornerRadius="12" ClipToBounds="True">
+                        </avalonDock:LayoutAnchorable>
+                    </avalonDock:LayoutAnchorablePane>
+                    <avalonDock:LayoutAnchorablePane DockHeight="*">
+                        <avalonDock:LayoutAnchorable Title="Regiões de diálogo" ContentId="capture-video-roi" CanClose="True" CanHide="True" CanFloat="True" CanAutoHide="True">
+                            <ScrollViewer x:Name="RoiPanelContent" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled" Padding="0,0,4,0">
+                                <Border Background="{StaticResource SurfaceBrush}" BorderBrush="{StaticResource BorderBrushSoft}" BorderThickness="1" CornerRadius="12" Padding="12" Margin="0,0,0,6">
+                                    <StackPanel>
+                                        <Grid Margin="2,0,2,9"><Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+                                            <StackPanel><TextBlock Text="REGIÕES DE DIÁLOGO" FontSize="10" FontWeight="Bold" Foreground="{StaticResource MutedBrush}"/><TextBlock Text="Ative, organize e configure cada área de leitura" FontSize="10" Foreground="{StaticResource MutedBrush}" Margin="0,3,0,0"/></StackPanel>
+                                            <Button x:Name="LockAllRoisButton" Grid.Column="1" Content="◇" Padding="7,4" Margin="0,0,7,0" Click="LockAllRois_Click" ToolTip="Travar ou liberar a edição das regiões na prévia" />
+                                            <TextBlock x:Name="RoiCountText" Grid.Column="2" Text="1 / 8" FontSize="10" Foreground="{StaticResource TealBrush}" VerticalAlignment="Center" />
+                                        </Grid>
+                                        <Button x:Name="AddRoiButton" Content="＋  Adicionar região de diálogo (ROI)" Click="AddRoi_Click" Padding="10,8" Margin="0,0,0,7" />
+                                        <ItemsControl x:Name="RoiRegionsList">
+                                            <ItemsControl.ItemTemplate>
+                                                <DataTemplate>
+                                                    <Border Background="#17283D" CornerRadius="7" Padding="7,5" Margin="0,2">
+                                                        <Grid><Grid.ColumnDefinitions><ColumnDefinition Width="Auto"/><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/><ColumnDefinition Width="Auto"/><ColumnDefinition Width="Auto"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+                                                            <CheckBox IsChecked="{Binding Enabled, UpdateSourceTrigger=PropertyChanged}" VerticalAlignment="Center" Margin="1,0,7,0" Checked="RoiEnabled_Changed" Unchecked="RoiEnabled_Changed" ToolTip="Ativar ou desativar esta área no OCR"/>
+                                                            <TextBox Grid.Column="1" Text="{Binding Name, UpdateSourceTrigger=PropertyChanged}" Padding="6,5" FontSize="11" VerticalContentAlignment="Center" GotFocus="RoiName_GotFocus" LostFocus="RoiName_LostFocus"/>
+                                                            <Button Grid.Column="2" Content="◉" Padding="7,4" Margin="4,0,0,0" Click="RoiVisibility_Click" ToolTip="Mostrar ou ocultar o contorno na prévia; o OCR continua ativo"/>
+                                                            <Button Grid.Column="3" Content="■" Foreground="{Binding Color, Converter={StaticResource HexColorBrushConverter}}" Padding="7,4" Margin="4,0,0,0" Click="RoiColor_Click" ToolTip="Cor da região"/>
+                                                            <Button Grid.Column="4" Content="⚙" Padding="7,4" Margin="4,0,0,0" Click="RoiSettings_Click" ToolTip="Configurar tempo de vida, personagem e movimento"/>
+                                                            <Button Grid.Column="5" Content="×" Padding="8,4" Margin="4,0,0,0" Click="DeleteRoi_Click" ToolTip="Remover região"/>
+                                                        </Grid>
+                                                    </Border>
+                                                </DataTemplate>
+                                            </ItemsControl.ItemTemplate>
+                                        </ItemsControl>
+                                        <TextBlock Text="Arraste a área dourada PERSONAGEM para movê-la. Se ela estiver sobreposta à legenda, segure Alt para selecionar a ROI da legenda; use o quadrado inferior direito para redimensionar." FontSize="9" Foreground="{StaticResource MutedBrush}" TextWrapping="Wrap" Margin="2,7,2,0" />
+                                    </StackPanel>
+                                </Border>
+                            </ScrollViewer>
+                        </avalonDock:LayoutAnchorable>
+                    </avalonDock:LayoutAnchorablePane>
+                    </avalonDock:LayoutPanel>
+                    <avalonDock:LayoutPanel Orientation="Vertical">
+                        <avalonDock:LayoutAnchorablePane DockHeight="2*">
+                            <avalonDock:LayoutAnchorable Title="Prévia do vídeo" ContentId="capture-video-preview" CanClose="True" CanHide="True" CanFloat="True" CanAutoHide="True">
+                <Border x:Name="VideoPreviewPanelContent" Background="#070D16" BorderBrush="{StaticResource BorderBrushSoft}" BorderThickness="1" CornerRadius="12" ClipToBounds="True">
                     <Grid>
                         <Grid.RowDefinitions><RowDefinition Height="*"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
                         <Grid x:Name="FrameSurface" Grid.Row="0" Background="#070D16" ClipToBounds="True">
                             <Image x:Name="PreviewImage" Stretch="Uniform" Visibility="Collapsed" />
                             <MediaElement x:Name="VideoPlayer" LoadedBehavior="Manual" UnloadedBehavior="Manual" Stretch="Uniform" Visibility="Collapsed" MediaOpened="VideoPlayer_MediaOpened" MediaFailed="VideoPlayer_MediaFailed" />
+                            <webview:WebView2 x:Name="BrowserVideoPlayer" Visibility="Collapsed" />
                             <Canvas x:Name="RoiCanvas" Background="Transparent" ClipToBounds="True" SizeChanged="RoiCanvas_SizeChanged" MouseLeftButtonDown="RoiCanvas_MouseLeftButtonDown" MouseMove="RoiCanvas_MouseMove" MouseLeftButtonUp="RoiCanvas_MouseLeftButtonUp" />
-                            <Border x:Name="PlaybackCaptionPanel" VerticalAlignment="Bottom" HorizontalAlignment="Center" MaxWidth="78%" Margin="48,0,48,36" Padding="16,9" Background="#E60A1421" BorderBrush="#704B6685" BorderThickness="1" CornerRadius="8" Visibility="Collapsed" IsHitTestVisible="False">
+                            <Border x:Name="PlaybackCaptionPanel" VerticalAlignment="Bottom" HorizontalAlignment="Center" MaxWidth="852" Margin="48,0,48,36" Padding="16,9" Background="#E60A1421" BorderBrush="#704B6685" BorderThickness="1" CornerRadius="8" Visibility="Collapsed" IsHitTestVisible="False">
                                 <StackPanel>
                                     <TextBlock x:Name="PlaybackCaptionSpeaker" FontSize="10" FontWeight="Bold" Foreground="#70D8C5" TextAlignment="Center" TextWrapping="Wrap" />
                                     <TextBlock x:Name="PlaybackCaptionText" FontSize="16" FontWeight="SemiBold" Foreground="White" TextAlignment="Center" TextWrapping="Wrap" MaxWidth="820" />
@@ -121,32 +240,39 @@
                             <Grid>
                                 <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
                                 <Grid Grid.Row="0">
-                                    <Grid.ColumnDefinitions><ColumnDefinition Width="Auto"/><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+                                    <Grid.ColumnDefinitions><ColumnDefinition Width="Auto"/><ColumnDefinition Width="Auto"/><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/><ColumnDefinition Width="Auto"/><ColumnDefinition Width="Auto"/><ColumnDefinition Width="Auto"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
                                     <Button x:Name="PlayPauseButton" Content="▶" ToolTip="Reproduzir" Click="PlayPause_Click" Padding="9,4" Margin="0,0,9,0" IsEnabled="False" />
-                                    <Slider x:Name="PlayerTimeline" Grid.Column="1" Minimum="0" Maximum="1" ValueChanged="PlayerTimeline_ValueChanged" PreviewMouseLeftButtonDown="PlayerTimeline_PreviewMouseLeftButtonDown" PreviewMouseLeftButtonUp="PlayerTimeline_PreviewMouseLeftButtonUp" VerticalAlignment="Center" IsEnabled="False" />
-                                    <TextBlock x:Name="PlayerTimeText" Grid.Column="2" Text="00:00 / 00:00" FontSize="10" Foreground="{StaticResource MutedBrush}" VerticalAlignment="Center" Margin="10,0,10,0" />
-                                    <ComboBox x:Name="PlaybackSpeed" Grid.Column="3" Width="76" SelectedIndex="2" SelectionChanged="PlaybackSpeed_SelectionChanged" ToolTip="Velocidade de reprodução">
-                                        <ComboBoxItem Content="0,5×" Tag="0.5"/><ComboBoxItem Content="1×" Tag="1"/><ComboBoxItem Content="1,5×" Tag="1.5"/><ComboBoxItem Content="2×" Tag="2"/><ComboBoxItem Content="3×" Tag="3"/><ComboBoxItem Content="5×" Tag="5"/>
+                                    <TextBlock x:Name="PlayerTimeText" Grid.Column="1" Text="00:00 / 00:00" FontSize="10" Foreground="{StaticResource MutedBrush}" VerticalAlignment="Center" Margin="0,0,10,0" />
+                                    <Slider x:Name="PlayerTimeline" Grid.Column="2" Minimum="0" Maximum="1" ValueChanged="PlayerTimeline_ValueChanged" PreviewMouseLeftButtonDown="PlayerTimeline_PreviewMouseLeftButtonDown" PreviewMouseLeftButtonUp="PlayerTimeline_PreviewMouseLeftButtonUp" PreviewKeyUp="PlayerTimeline_PreviewKeyUp" VerticalAlignment="Center" IsEnabled="False" />
+                                    <TextBlock Grid.Column="3" Text="Velocidade" FontSize="9" Foreground="{StaticResource MutedBrush}" VerticalAlignment="Center" Margin="8,0,4,0" />
+                                    <ComboBox x:Name="PlaybackSpeed" Grid.Column="4" Width="69" SelectedIndex="1" SelectionChanged="PlaybackSpeed_SelectionChanged" ToolTip="Velocidade da prévia; tempos dos diálogos continuam em segundos do vídeo">
+                                        <ComboBoxItem Content="0,5×" Tag="0.5"/><ComboBoxItem Content="1×" Tag="1"/><ComboBoxItem Content="1,5×" Tag="1.5"/><ComboBoxItem Content="2×" Tag="2"/><ComboBoxItem Content="3×" Tag="3"/><ComboBoxItem Content="5×" Tag="5"/><ComboBoxItem Content="10×" Tag="10"/><ComboBoxItem Content="15×" Tag="15"/><ComboBoxItem Content="20×" Tag="20"/>
                                     </ComboBox>
+                                    <Button x:Name="CaptureCcButton" Grid.Column="5" Content="CC" Click="CaptureCc_Click" Padding="6,3" Margin="7,0,0,0" ToolTip="Mostrar ou ocultar legenda OCR no vídeo" />
+                                    <Button Grid.Column="6" Content="◖ ×" IsEnabled="False" Padding="5,3" Margin="4,0,0,0" ToolTip="Este vídeo foi obtido sem áudio" />
+                                    <Button x:Name="FitPreviewButton" Grid.Column="7" Content="⛶" Click="FitPreview_Click" Padding="7,3" Margin="4,0,0,0" ToolTip="Preencher ou ajustar a prévia" />
                                 </Grid>
-                                <TextBlock Grid.Row="1" Text="Reprodução sincronizada do arquivo · a extração respeita início, duração e ROI informados" FontSize="9" Foreground="{StaticResource MutedBrush}" Margin="0,5,0,0" />
+                                <TextBlock x:Name="PlayerModeText" Grid.Row="1" Text="Reprodução sincronizada do arquivo · a extração respeita início, duração e ROI informados" FontSize="10" Foreground="{StaticResource MutedBrush}" Margin="0,6,0,0" Visibility="Collapsed" />
                             </Grid>
                         </Border>
                     </Grid>
                 </Border>
-
-                <Border Grid.Row="2" Background="{StaticResource SurfaceBrush}" BorderBrush="{StaticResource BorderBrushSoft}" BorderThickness="1" CornerRadius="12" Padding="14">
+                            </avalonDock:LayoutAnchorable>
+                        </avalonDock:LayoutAnchorablePane>
+                        <avalonDock:LayoutAnchorablePane DockHeight="*">
+                            <avalonDock:LayoutAnchorable Title="Blocos e sessões" ContentId="capture-video-sessions" CanClose="True" CanHide="True" CanFloat="True" CanAutoHide="True">
+                <Border x:Name="VideoSessionsPanelContent" Background="{StaticResource SurfaceBrush}" BorderBrush="{StaticResource BorderBrushSoft}" BorderThickness="1" CornerRadius="12" Padding="14">
                     <Grid>
                         <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/><RowDefinition Height="*"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
                         <Grid>
                             <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
-                            <StackPanel><TextBlock Text="BLOCOS E SESSÕES" FontSize="10" FontWeight="Bold" Foreground="{StaticResource MutedBrush}"/><TextBlock x:Name="SessionSummaryText" Text="Carregando sessões do projeto…" FontSize="11" Foreground="{StaticResource MutedBrush}" Margin="0,4,0,0"/></StackPanel>
+                            <StackPanel><TextBlock Text="BLOCOS E SESSÕES" FontSize="10" FontWeight="Bold" Foreground="{StaticResource TealBrush}"/><TextBlock x:Name="SessionSummaryText" Text="Carregando sessões do projeto…" FontSize="12" Foreground="{StaticResource MutedBrush}" TextWrapping="Wrap" Margin="0,5,8,0"/></StackPanel>
                             <Button Grid.Column="1" Content="↻ Atualizar" Click="Refresh_Click" Padding="10,6" VerticalAlignment="Center" />
                         </Grid>
                         <Grid Grid.Row="1" Margin="0,13,0,9">
                             <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
-                            <TextBlock x:Name="SelectedSessionText" Text="Selecione um bloco para ver o estado." FontSize="11" FontWeight="SemiBold" TextTrimming="CharacterEllipsis" VerticalAlignment="Center" />
-                            <TextBlock x:Name="ProgressStatsText" Grid.Column="1" Text="" FontSize="10" Foreground="{StaticResource MutedBrush}" VerticalAlignment="Center" Margin="8,0,0,0" />
+                            <TextBlock x:Name="SelectedSessionText" Text="Selecione um bloco para ver o estado." FontSize="12" FontWeight="SemiBold" TextTrimming="CharacterEllipsis" VerticalAlignment="Center" />
+                            <TextBlock x:Name="ProgressStatsText" Grid.Column="1" Text="" FontSize="11" Foreground="{StaticResource MutedBrush}" VerticalAlignment="Center" Margin="8,0,0,0" />
                         </Grid>
                         <Grid Grid.Row="2">
                             <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="*"/></Grid.RowDefinitions>
@@ -156,9 +282,9 @@
                                     <DataTemplate>
                                         <Grid Margin="3,3,6,3">
                                             <Grid.ColumnDefinitions><ColumnDefinition Width="74"/><ColumnDefinition Width="*"/><ColumnDefinition Width="110"/></Grid.ColumnDefinitions>
-                                            <StackPanel><TextBlock Text="{Binding TimeLabel}" FontSize="11" FontWeight="SemiBold"/><TextBlock Text="{Binding DurationLabel}" FontSize="9" Foreground="{StaticResource MutedBrush}" Margin="0,3,0,0"/></StackPanel>
-                                            <StackPanel Grid.Column="1" Margin="9,0,6,0"><TextBlock Text="{Binding SourceUri}" FontSize="10" TextTrimming="CharacterEllipsis"/><TextBlock Text="{Binding Progress.ActivityMessage, TargetNullValue='Sessão salva no projeto'}" FontSize="9" Foreground="{StaticResource MutedBrush}" TextTrimming="CharacterEllipsis" Margin="0,3,0,0"/></StackPanel>
-                                            <TextBlock Grid.Column="2" Text="{Binding StateLabel}" FontSize="9" Foreground="{StaticResource TealBrush}" HorizontalAlignment="Right" VerticalAlignment="Center" TextWrapping="Wrap" TextAlignment="Right" />
+                                            <StackPanel><TextBlock Text="{Binding TimeLabel}" FontSize="12" FontWeight="SemiBold"/><TextBlock Text="{Binding DurationLabel}" FontSize="10" Foreground="{StaticResource MutedBrush}" Margin="0,4,0,0"/></StackPanel>
+                                            <StackPanel Grid.Column="1" Margin="10,0,8,0"><TextBlock Text="{Binding SourceUri}" FontSize="11" TextTrimming="CharacterEllipsis"/><TextBlock Text="{Binding Progress.ActivityMessage, TargetNullValue='Sessão salva no projeto'}" FontSize="10" Foreground="{StaticResource MutedBrush}" TextTrimming="CharacterEllipsis" Margin="0,4,0,0"/></StackPanel>
+                                            <TextBlock Grid.Column="2" Text="{Binding StateLabel}" FontSize="10" Foreground="{StaticResource TealBrush}" HorizontalAlignment="Right" VerticalAlignment="Center" TextWrapping="Wrap" TextAlignment="Right" />
                                         </Grid>
                                     </DataTemplate>
                                 </ListView.ItemTemplate>
@@ -167,61 +293,294 @@
                         <StackPanel Grid.Row="3" Orientation="Horizontal" HorizontalAlignment="Right" Margin="0,10,0,0">
                             <Button x:Name="PauseButton" Content="Ⅱ  Pausar" Click="Pause_Click" Padding="11,7" Margin="0,0,7,0" IsEnabled="False" />
                             <Button x:Name="ResumeButton" Content="↻  Continuar do ponto salvo" Click="Resume_Click" Padding="11,7" Margin="0,0,7,0" IsEnabled="False" />
-                            <Button x:Name="NextBlockButton" Content="Próximo bloco  →" Style="{StaticResource PrimaryButton}" Click="NextBlock_Click" Padding="12,7" IsEnabled="False" />
                         </StackPanel>
                     </Grid>
                 </Border>
-            </Grid>
-        </Grid>
+                            </avalonDock:LayoutAnchorable>
+                        </avalonDock:LayoutAnchorablePane>
+                    </avalonDock:LayoutPanel>
+                </avalonDock:LayoutPanel>
+            </avalonDock:LayoutRoot>
+        </avalonDock:DockingManager>
 
-        <Border x:Name="RealCapturePanel" Grid.Row="2" Visibility="Collapsed" Background="{StaticResource SurfaceBrush}" BorderBrush="{StaticResource BorderBrushSoft}" BorderThickness="1" CornerRadius="14" Padding="18">
-            <Grid>
-                <Grid.ColumnDefinitions><ColumnDefinition Width="350"/><ColumnDefinition Width="14"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
-                <Border Grid.Column="0" Background="#101B2A" BorderBrush="{StaticResource BorderBrushSoft}" BorderThickness="1" CornerRadius="12" Padding="16">
-                    <StackPanel>
-                        <TextBlock Text="CAPTURA REAL · JOGO" FontSize="10" FontWeight="Bold" Foreground="{StaticResource TealBrush}" />
-                        <TextBlock Text="Escolha a janela do jogo" FontSize="20" FontWeight="Bold" Margin="0,6,0,5" />
-                        <TextBlock Text="O DubSync captura a janela e abre a faixa de ferramentas sobre o jogo. Esta tela não espelha a imagem do jogo." FontSize="11" Foreground="{StaticResource MutedBrush}" TextWrapping="Wrap" Margin="0,0,0,13" />
-                        <TextBlock Text="Janela visível" FontSize="11" FontWeight="SemiBold" />
-                        <ComboBox x:Name="GameWindowSelector" DisplayMemberPath="DisplayLabel" Margin="0,5,0,0" MinHeight="34" />
-                        <Button Content="↻  Atualizar janelas" Click="RefreshGameWindows_Click" HorizontalAlignment="Left" Padding="10,6" Margin="0,8,0,13" />
-                        <Grid>
-                            <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="12"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
-                            <StackPanel><TextBlock Text="Idioma" FontSize="11"/><TextBox x:Name="RuntimeLanguageInput" Text="en" Margin="0,4,0,0"/></StackPanel>
-                            <StackPanel Grid.Column="2"><TextBlock Text="Perfil de desempenho" FontSize="11"/><ComboBox x:Name="RuntimeFpsSelector" SelectedIndex="1" Margin="0,4,0,0"><ComboBoxItem Content="Eco · Captura 15 / análise 5 FPS" Tag="15|5"/><ComboBoxItem Content="Balanceado · Captura 30 / análise 10 FPS" Tag="30|10"/><ComboBoxItem Content="Alta precisão · Captura 60 / análise 20 FPS" Tag="60|20"/></ComboBox></StackPanel>
-                        </Grid>
-                        <TextBlock Text="A ROI inicial usa os percentuais da captura por vídeo. Depois de iniciar, ajuste, adicione ou remova áreas diretamente sobre o jogo no overlay. O OCR é chamado quando a ROI muda; sem mudança, os frames são ignorados." FontSize="10" Foreground="{StaticResource MutedBrush}" TextWrapping="Wrap" Margin="0,12,0,0" />
-                        <Button x:Name="StartRuntimeButton" Content="◎  Iniciar captura no jogo" Style="{StaticResource PrimaryButton}" Click="StartRuntimeCapture_Click" Padding="12,9" HorizontalAlignment="Stretch" Margin="0,16,0,0" />
-                        <Button x:Name="CalibrateRuntimeButton" Content="✦  Calibrar ROI com IA" Click="CalibrateRuntime_Click" Padding="12,8" HorizontalAlignment="Stretch" Margin="0,7,0,0" IsEnabled="False" />
-                        <TextBlock Text="A calibração envia até 3 frames do jogo para o modelo configurado e pede sua autorização antes do envio." FontSize="10" Foreground="{StaticResource MutedBrush}" TextWrapping="Wrap" Margin="2,6,2,0" />
-                        <TextBlock x:Name="RuntimeErrorText" Foreground="#FF777E" FontSize="11" TextWrapping="Wrap" Visibility="Collapsed" Margin="2,9,2,0" />
-                    </StackPanel>
+        <avalonDock:DockingManager x:Name="RealCapturePanel" Grid.Row="2" Visibility="Collapsed" Background="{StaticResource CanvasBrush}" AllowDetachedWindows="True">
+            <avalonDock:DockingManager.Theme><themes:ArcDarkTheme /></avalonDock:DockingManager.Theme>
+            <avalonDock:LayoutRoot>
+                <avalonDock:LayoutPanel Orientation="Horizontal">
+                    <avalonDock:LayoutAnchorablePane DockWidth="350">
+                        <avalonDock:LayoutAnchorable Title="Áreas de captura real" ContentId="capture-real-settings" CanClose="True" CanHide="True" CanFloat="True" CanAutoHide="True">
+                <Border x:Name="RuntimeSettingsPanelContent" Background="#101B2A" BorderBrush="{StaticResource BorderBrushSoft}" BorderThickness="1" CornerRadius="12" Padding="14">
+                    <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled"><StackPanel>
+                        <TextBlock Text="CAPTURA REAL · FLUXO INDEPENDENTE" FontSize="11" FontWeight="Bold" Foreground="{StaticResource TealBrush}" />
+                        <TextBlock Text="Áreas de captura" FontSize="20" FontWeight="Bold" Margin="0,4,0,4" />
+                        <TextBlock Text="Leia as legendas ao vivo com molduras posicionadas sobre o jogo. As falas são gravadas no mesmo projeto e na mesma base que a análise por vídeo, sem pausar ou encerrar vídeos em processamento." FontSize="12" Foreground="{StaticResource MutedBrush}" TextWrapping="Wrap" Margin="0,0,0,11" />
+
+                        <Border Background="#0C1523" BorderBrush="#36516B" BorderThickness="1" CornerRadius="9" Padding="9" Margin="0,0,0,10">
+                            <StackPanel>
+                                <Button x:Name="RuntimePositionOverlayButton" Content="▣  Mostrar molduras no jogo" Click="RuntimePositionOverlay_Click" Padding="10,8" HorizontalAlignment="Stretch" ToolTip="Exibe as molduras por cima do jogo sem iniciar a captura nem o OCR." />
+                                <Grid Margin="0,7,0,0">
+                                    <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="7"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
+                                    <Button Content="＋  Adicionar legenda" Click="RuntimeAddDialogueOverlay_Click" Padding="8,7" ToolTip="Desenhe uma nova moldura para ler a legenda sobre o jogo." />
+                                    <Button Grid.Column="2" Content="＋  Identificador de personagem" Click="RuntimeAddSpeakerOverlay_Click" Padding="8,7" ToolTip="Desenhe uma área de nome/personagem vinculada à moldura selecionada." />
+                                </Grid>
+                                <TextBlock Text="Arraste o centro da moldura para mover e as bordas para redimensionar. O overlay salva as áreas no perfil local; iniciar captura e OCR continua sendo uma ação separada." FontSize="10" Foreground="{StaticResource MutedBrush}" TextWrapping="Wrap" Margin="2,6,2,0" />
+                            </StackPanel>
+                        </Border>
+
+                        <Border Background="#0C1523" BorderBrush="#36516B" BorderThickness="1" CornerRadius="9" Padding="10" Margin="0,0,0,9">
+                            <Grid>
+                                <Grid.ColumnDefinitions><ColumnDefinition Width="Auto"/><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+                                <TextBlock Text="▣" FontSize="20" Foreground="{StaticResource TealBrush}" VerticalAlignment="Center" Margin="0,0,9,0" />
+                                <StackPanel Grid.Column="1" VerticalAlignment="Center">
+                                    <TextBlock Text="Captura automática da tela do jogo" FontSize="12" FontWeight="SemiBold" />
+                                    <TextBlock x:Name="RuntimeSourceStatusText" Text="A tela será detectada automaticamente ao iniciar." FontSize="10" Foreground="{StaticResource MutedBrush}" TextWrapping="Wrap" Margin="0,2,0,0" />
+                                </StackPanel>
+                                <Button Grid.Column="2" Content="↻" Click="RefreshRuntimeMonitors_Click" Padding="8,5" Margin="8,0,0,0" ToolTip="Detectar novamente a tela automaticamente" />
+                            </Grid>
+                        </Border>
+
+                        <!-- Internal capture source controls stay available to the runtime and recovery code; source/window selection is intentionally automatic in this workflow. -->
+                        <StackPanel Visibility="Collapsed" IsHitTestVisible="False">
+                            <ComboBox x:Name="RuntimeSourceSelector" SelectedIndex="1">
+                                <ComboBoxItem Content="Janela do jogo" Tag="window" />
+                                <ComboBoxItem Content="Monitor inteiro" Tag="monitor" />
+                                <ComboBoxItem Content="Área personalizada" Tag="custom_area" />
+                            </ComboBox>
+                            <TextBlock x:Name="RuntimeSourceHelpText" Text="A tela principal será capturada automaticamente." />
+                            <StackPanel x:Name="RuntimeWindowSourcePanel">
+                                <ComboBox x:Name="GameWindowSelector" SelectionChanged="GameWindowSelector_SelectionChanged">
+                                    <ComboBox.ItemTemplate><DataTemplate><TextBlock Text="{Binding DisplayLabel}" TextTrimming="CharacterEllipsis" /></DataTemplate></ComboBox.ItemTemplate>
+                                </ComboBox>
+                                <Button Content="Procurar janelas" Click="RefreshGameWindows_Click" />
+                            </StackPanel>
+                            <StackPanel x:Name="RuntimeMonitorSourcePanel" Visibility="Collapsed">
+                                <ComboBox x:Name="RuntimeMonitorSelector" SelectionChanged="RuntimeMonitorSelector_SelectionChanged">
+                                    <ComboBox.ItemTemplate><DataTemplate><TextBlock Text="{Binding DisplayLabel}" TextTrimming="CharacterEllipsis" /></DataTemplate></ComboBox.ItemTemplate>
+                                </ComboBox>
+                                <TextBlock x:Name="RuntimeMonitorHelpText" Text="A tela é detectada automaticamente." />
+                            </StackPanel>
+                            <StackPanel x:Name="RuntimeCustomAreaPanel" Visibility="Collapsed">
+                                <TextBox x:Name="RuntimeAreaXInput" Text="0"/><TextBox x:Name="RuntimeAreaYInput" Text="0"/>
+                                <TextBox x:Name="RuntimeAreaWidthInput" Text="1280"/><TextBox x:Name="RuntimeAreaHeightInput" Text="720"/>
+                            </StackPanel>
+                        </StackPanel>
+
+                        <Border x:Name="RuntimeRecoveryPanel" Background="#16263A" BorderBrush="#D7A84A" BorderThickness="1" CornerRadius="7" Padding="9" Margin="0,0,0,10" Visibility="Collapsed">
+                            <StackPanel>
+                                <TextBlock Text="SESSÃO SALVA · RETOMADA SEGURA" FontSize="9" FontWeight="Bold" Foreground="#F3C76B" />
+                                <TextBlock x:Name="RuntimeRecoveryText" Text="Abra o jogo na tela usada anteriormente para retomar." FontSize="10" Foreground="{StaticResource TextBrush}" TextWrapping="Wrap" Margin="0,4,0,0" />
+                            </StackPanel>
+                        </Border>
+
+                        <Border Background="#16263A" BorderBrush="#36516B" BorderThickness="1" CornerRadius="9" Padding="11" Margin="0,0,0,9">
+                            <StackPanel>
+                                <TextBlock Text="EXIBIÇÃO DAS FALAS DETECTADAS" FontSize="10" FontWeight="Bold" Foreground="{StaticResource TealBrush}" Margin="0,0,0,7" />
+                                <Grid>
+                                    <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+                                    <StackPanel VerticalAlignment="Center">
+                                        <TextBlock Text="Opacidade do cartão de legenda" FontSize="11" />
+                                        <Slider x:Name="RuntimeSpeechOpacitySlider" Minimum="35" Maximum="100" Value="92" TickFrequency="5" IsSnapToTickEnabled="False" Margin="0,4,8,0" ToolTip="100% mantém o cartão totalmente opaco; valores menores deixam o jogo mais visível através dele." />
+                                    </StackPanel>
+                                    <TextBlock x:Name="RuntimeSpeechOpacityText" Grid.Column="1" Text="92%" FontSize="11" Foreground="{StaticResource TealBrush}" VerticalAlignment="Center" Margin="0,12,2,0" />
+                                </Grid>
+                                <TextBlock Text="Confirmação automática" FontSize="11" Margin="0,5,0,0" />
+                                <ComboBox x:Name="RuntimeSpeechConfirmModeSelector" SelectedIndex="0" Margin="0,4,0,0" MinHeight="31" FontSize="11">
+                                    <ComboBoxItem Content="Manual · revisar cada fala" Tag="manual" />
+                                    <ComboBoxItem Content="Após o tempo na tela" Tag="timeout" />
+                                    <ComboBoxItem Content="Quando surgir outra fala" Tag="next" />
+                                </ComboBox>
+                                <Grid Margin="0,6,0,0">
+                                    <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="150"/></Grid.ColumnDefinitions>
+                                    <StackPanel VerticalAlignment="Center">
+                                        <TextBlock Text="Tempo na tela / antes de confirmar" FontSize="11" />
+                                        <TextBlock Text="Aplicado ao modo automático por tempo." FontSize="10" Foreground="{StaticResource MutedBrush}" Margin="0,2,0,0" />
+                                    </StackPanel>
+                                    <ComboBox x:Name="RuntimeSpeechDurationSelector" Grid.Column="1" SelectedIndex="2" MinHeight="31" FontSize="11" ToolTip="Tempo que a fala fica visível antes de ser confirmada automaticamente.">
+                                        <ComboBoxItem Content="2 segundos" Tag="2" />
+                                        <ComboBoxItem Content="3 segundos" Tag="3" />
+                                        <ComboBoxItem Content="5 segundos" Tag="5" />
+                                        <ComboBoxItem Content="8 segundos" Tag="8" />
+                                        <ComboBoxItem Content="10 segundos" Tag="10" />
+                                        <ComboBoxItem Content="15 segundos" Tag="15" />
+                                        <ComboBoxItem Content="20 segundos" Tag="20" />
+                                    </ComboBox>
+                                </Grid>
+                                <TextBlock x:Name="RuntimeSpeechConfirmHelpText" Text="No modo automático, o DubSync aceita o texto OCR sem revisão manual. O modo manual continua como padrão." FontSize="10" Foreground="{StaticResource MutedBrush}" TextWrapping="Wrap" Margin="1,6,1,0" />
+                            </StackPanel>
+                        </Border>
+
+                        <Border Background="#16263A" BorderBrush="#36516B" BorderThickness="1" CornerRadius="9" Padding="11" Margin="0,0,0,9">
+                            <StackPanel>
+                                <Grid Margin="0,0,0,8">
+                                    <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+                                    <StackPanel><TextBlock Text="ÁREAS DE LEITURA" FontSize="10" FontWeight="Bold" Foreground="{StaticResource TealBrush}"/><TextBlock Text="Uma ROI para cada legenda ou nome em tela." FontSize="10" Foreground="{StaticResource MutedBrush}" Margin="0,3,0,0"/></StackPanel>
+                                    <TextBlock x:Name="RuntimeRoiCountText" Grid.Column="1" Text="1 / 1" FontSize="11" Foreground="{StaticResource TealBrush}" VerticalAlignment="Center" Margin="8,0" />
+                                    <Button x:Name="RuntimeAddRoiButton" Grid.Column="2" Content="＋ Área" Click="AddRoi_Click" Padding="9,6" ToolTip="Adicionar uma nova moldura de leitura" />
+                                </Grid>
+                                <Grid>
+                                    <Grid.ColumnDefinitions><ColumnDefinition Width="Auto"/><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+                                    <Button Content="‹" Click="RuntimeRoiPrevious_Click" Padding="10,6" Margin="0,0,6,0" ToolTip="Área anterior" />
+                                    <ComboBox x:Name="RuntimeRoiSelector" Grid.Column="1" DisplayMemberPath="DisplayName" SelectionChanged="RuntimeRoiSelector_SelectionChanged" MinHeight="34" FontSize="12" ToolTip="Selecione a moldura para editar" />
+                                    <Button Grid.Column="2" Content="›" Click="RuntimeRoiNext_Click" Padding="10,6" Margin="6,0,0,0" ToolTip="Próxima área" />
+                                </Grid>
+                                <Grid x:Name="RuntimeRoiDetailsPanel" DataContext="{Binding SelectedItem, ElementName=RuntimeRoiSelector}" Margin="0,9,0,0">
+                                    <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
+                                    <Grid>
+                                        <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+                                        <CheckBox Content="Ativa para leitura" IsChecked="{Binding Enabled, UpdateSourceTrigger=PropertyChanged}" Checked="RoiEnabled_Changed" Unchecked="RoiEnabled_Changed" VerticalAlignment="Center" ToolTip="Desmarque para ignorar temporariamente esta área no OCR." />
+                                        <Button Grid.Column="1" Content="🗑" Click="DeleteRoi_Click" Padding="8,5" ToolTip="Excluir esta área de leitura" />
+                                    </Grid>
+                                    <TextBox Grid.Row="1" Text="{Binding Name, UpdateSourceTrigger=PropertyChanged}" Margin="0,6,0,0" Padding="8,6" FontSize="12" VerticalContentAlignment="Center" GotFocus="RoiName_GotFocus" LostFocus="RoiName_LostFocus" ToolTip="Nome para identificar esta moldura" />
+                                    <Expander Grid.Row="2" Header="Coordenadas (%) · ajuste fino" IsExpanded="False" Margin="0,8,0,0">
+                                        <StackPanel Margin="2,7,2,0">
+                                            <Grid>
+                                                <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="8"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
+                                                <StackPanel><TextBlock Text="X (%)" FontSize="10" Foreground="{StaticResource MutedBrush}"/><TextBox Text="{Binding X, UpdateSourceTrigger=LostFocus}" LostFocus="RuntimeRoiGeometry_LostFocus" Padding="7,5" Margin="0,3,0,0" /></StackPanel>
+                                                <StackPanel Grid.Column="2"><TextBlock Text="Y (%)" FontSize="10" Foreground="{StaticResource MutedBrush}"/><TextBox Text="{Binding Y, UpdateSourceTrigger=LostFocus}" LostFocus="RuntimeRoiGeometry_LostFocus" Padding="7,5" Margin="0,3,0,0" /></StackPanel>
+                                            </Grid>
+                                            <Grid Margin="0,6,0,0">
+                                                <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="8"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
+                                                <StackPanel><TextBlock Text="Largura (%)" FontSize="10" Foreground="{StaticResource MutedBrush}"/><TextBox Text="{Binding Width, UpdateSourceTrigger=LostFocus}" LostFocus="RuntimeRoiGeometry_LostFocus" Padding="7,5" Margin="0,3,0,0" /></StackPanel>
+                                                <StackPanel Grid.Column="2"><TextBlock Text="Altura (%)" FontSize="10" Foreground="{StaticResource MutedBrush}"/><TextBox Text="{Binding Height, UpdateSourceTrigger=LostFocus}" LostFocus="RuntimeRoiGeometry_LostFocus" Padding="7,5" Margin="0,3,0,0" /></StackPanel>
+                                            </Grid>
+                                        </StackPanel>
+                                    </Expander>
+                                </Grid>
+                                <TextBlock Text="Ajuste primeiro com o mouse: arraste o centro da moldura para mover e use as alças das bordas para redimensionar no jogo. As coordenadas ficam disponíveis para ajuste fino." FontSize="10" Foreground="{StaticResource MutedBrush}" TextWrapping="Wrap" Margin="1,7,1,0" />
+                            </StackPanel>
+                        </Border>
+
+                        <Border Background="#16263A" BorderBrush="#36516B" BorderThickness="1" CornerRadius="9" Padding="11" Margin="0,0,0,9">
+                            <StackPanel>
+                                <TextBlock Text="IDIOMA E DESEMPENHO" FontSize="10" FontWeight="Bold" Foreground="{StaticResource TealBrush}" Margin="0,0,0,8" />
+                                <Grid><Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="8"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
+                                    <StackPanel><TextBlock Text="Idioma" FontSize="11"/><TextBox x:Name="RuntimeLanguageInput" Text="en" Margin="0,4,0,0" MinHeight="32" FontSize="12" ToolTip="Código do idioma, como pt, en ou es." /></StackPanel>
+                                    <StackPanel Grid.Column="2"><TextBlock Text="Perfil de desempenho" FontSize="11"/><ComboBox x:Name="RuntimeFpsSelector" SelectedIndex="1" Margin="0,4,0,0" MinHeight="32" FontSize="11" ToolTip="Eco usa menos recursos; Alta precisão analisa mais quadros."><ComboBoxItem Content="Eco · 5 análises/s" Tag="15|5"/><ComboBoxItem Content="Balanceado · 10 análises/s" Tag="30|10"/><ComboBoxItem Content="Alta precisão · 20 análises/s" Tag="60|20"/></ComboBox></StackPanel>
+                                </Grid>
+                            </StackPanel>
+                        </Border>
+
+                        <Border Background="#16263A" BorderBrush="#36516B" BorderThickness="1" CornerRadius="9" Padding="11" Margin="0,0,0,9">
+                            <StackPanel>
+                                <TextBlock Text="PERSONAGEM E NARRAÇÃO" FontSize="10" FontWeight="Bold" Foreground="{StaticResource TealBrush}" Margin="0,0,0,5" />
+                                <CheckBox Content="Ler o nome do personagem em uma área separada" IsChecked="{Binding SpeakerEnabled, UpdateSourceTrigger=PropertyChanged}" Checked="RuntimeRoiSpeaker_Changed" Unchecked="RuntimeRoiSpeaker_Changed" ToolTip="Use uma segunda moldura para o nome que aparece acima ou ao lado da fala." />
+                                <TextBlock Text="Cada lista escolhe a voz da Dublagem para um personagem. Se estiver cinza, confirme o nome em Configurar personagem e voz; depois escolha um perfil vocal." FontSize="10" Foreground="{StaticResource MutedBrush}" TextWrapping="Wrap" Margin="0,1,0,7" />
+                                <TextBlock x:Name="RuntimeCharacterVoiceStatusText" Text="Carregando personagens desta área…" FontSize="10" Foreground="{StaticResource MutedBrush}" Margin="0,0,0,4" />
+                                <ItemsControl x:Name="RuntimeCharacterVoiceList">
+                                    <ItemsControl.ItemTemplate>
+                                        <DataTemplate>
+                                            <Border Background="#0C1523" BorderBrush="{StaticResource BorderBrushSoft}" BorderThickness="1" CornerRadius="7" Padding="7" Margin="0,3,0,0">
+                                                <StackPanel>
+                                                    <Grid><Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="1.5*"/></Grid.ColumnDefinitions>
+                                                        <TextBlock Text="{Binding Name}" VerticalAlignment="Center" TextTrimming="CharacterEllipsis" ToolTip="{Binding Name}" />
+                                                        <ComboBox Grid.Column="1" ItemsSource="{Binding VoiceOptions}" DisplayMemberPath="DisplayLabel" SelectedValuePath="VoiceProfileId"
+                                                                  SelectedValue="{Binding SelectedVoiceProfileId, UpdateSourceTrigger=PropertyChanged}" IsEnabled="{Binding VoiceSelectionEnabled}"
+                                                                  SelectionChanged="RuntimeCharacterVoice_SelectionChanged" MinHeight="30" FontSize="10" ToolTip="Perfil de voz padrão usado na Dublagem para este personagem." />
+                                                    </Grid>
+                                                    <TextBlock Text="{Binding VoiceMappingMessage}" FontSize="9" Foreground="{StaticResource MutedBrush}" TextWrapping="Wrap" Margin="1,3,0,0" />
+                                                </StackPanel>
+                                            </Border>
+                                        </DataTemplate>
+                                    </ItemsControl.ItemTemplate>
+                                </ItemsControl>
+                                <Button Content="♢  Configurar personagem e voz" Click="RoiSettings_Click" Padding="9,7" HorizontalAlignment="Stretch" Margin="0,7,0,0" ToolTip="Configura leitura do nome, personagens e perfis de voz desta área." />
+                            </StackPanel>
+                        </Border>
+
+                        <Border Background="#16263A" BorderBrush="#36516B" BorderThickness="1" CornerRadius="9" Padding="11" Margin="0,0,0,9">
+                            <StackPanel>
+                                <TextBlock Text="AJUSTE SOBRE O JOGO" FontSize="10" FontWeight="Bold" Foreground="{StaticResource TealBrush}" Margin="0,0,0,7" />
+                                <TextBlock Text="Use Mostrar molduras no jogo para posicionar as áreas antes de iniciar o OCR. Arraste a área selecionada até cobrir somente a legenda." FontSize="11" Foreground="{StaticResource MutedBrush}" TextWrapping="Wrap" />
+                                <Button x:Name="AdjustRuntimeRoiButton" Content="▣  Editar molduras no jogo" Click="AdjustRuntimeRoi_Click" Padding="10,8" HorizontalAlignment="Stretch" Margin="0,8,0,0" IsEnabled="False" />
+                                <Button x:Name="CompactRuntimeButton" Content="▤  Ativar modo compacto" Click="CompactRuntimeOverlay_Click" Padding="10,7" HorizontalAlignment="Stretch" Margin="0,6,0,0" IsEnabled="False" ToolTip="Mantém apenas os controles essenciais visíveis sobre o jogo." />
+                            </StackPanel>
+                        </Border>
+                        <Button x:Name="StartRuntimeButton" Content="▶  Iniciar captura e OCR" Style="{StaticResource PrimaryButton}" Click="StartRuntimeCapture_Click" Padding="12,10" HorizontalAlignment="Stretch" Margin="0,0,0,8" ToolTip="Inicia a captura da tela e a leitura automática usando as molduras salvas." />
+                        <TextBlock x:Name="RuntimeErrorText" Foreground="#FF777E" FontSize="12" TextWrapping="Wrap" Visibility="Collapsed" Margin="2,0,2,8" />
+                        <Button Content="✦  Configurar IA" Click="OpenRuntimeAiSettings_Click" Padding="12,8" HorizontalAlignment="Stretch" ToolTip="Abre a mesma página Calibração IA das Configurações do DubSync." />
+                        <Button x:Name="CalibrateRuntimeButton" Content="✦  Calibrar ROI com IA" Click="CalibrateRuntime_Click" Padding="12,8" HorizontalAlignment="Stretch" Margin="0,6,0,0" IsEnabled="False" ToolTip="Com uma captura em andamento, sugere uma ROI usando o modelo configurado." />
+                        <Expander Header="Detecção avançada de personagens" Margin="0,11,0,0" Foreground="{StaticResource TextBrush}">
+                            <StackPanel Margin="7,8,7,6">
+                                <CheckBox x:Name="RuntimeCharacterPrefixToggle" Content="Nome antes do divisor da fala" IsChecked="True" ToolTip="Quando a legenda incluir um nome antes do divisor configurado para a ROI, o DubSync registra o nome como personagem e a parte da direita como fala." />
+                                <TextBlock Text="Nome em outra posição? Adicione uma região de personagem na barra sobre o jogo." FontSize="11" Foreground="{StaticResource MutedBrush}" TextWrapping="Wrap" Margin="0,5,0,0" />
+                                <Border Background="#0C1523" BorderBrush="{StaticResource BorderBrushSoft}" BorderThickness="1" CornerRadius="8" Padding="9" Margin="0,9,0,0">
+                            <StackPanel>
+                                <CheckBox x:Name="RuntimeColorDetectionToggle" Content="Detectar personagem pela cor do texto da legenda" Margin="0,0,0,4" ToolTip="Ative para comparar as cores das letras encontradas dentro das ROIs de legenda. Não exige divisor nem ROI separada para o nome." />
+                                <StackPanel IsEnabled="{Binding IsChecked, ElementName=RuntimeColorDetectionToggle}">
+                                    <Grid>
+                                        <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+                                        <TextBlock Text="ASSOCIAR COR DA LETRA A PERSONAGEM" FontSize="9" FontWeight="Bold" Foreground="{StaticResource MutedBrush}" VerticalAlignment="Center" />
+                                        <Button Grid.Column="1" Content="＋ Regra" Click="AddRuntimeColorRule_Click" Padding="7,4" FontSize="10" />
+                                    </Grid>
+                                    <TextBlock Text="Informe personagem, cor HEX e tolerância. Exemplo: #FFD45A." FontSize="11" Foreground="{StaticResource MutedBrush}" TextWrapping="Wrap" Margin="0,4,0,5" />
+                                    <ItemsControl x:Name="RuntimeColorRulesList">
+                                        <ItemsControl.ItemTemplate>
+                                            <DataTemplate>
+                                                <Grid Margin="0,2,0,0">
+                                                    <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="76"/><ColumnDefinition Width="50"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+                                                    <TextBox Text="{Binding Name, UpdateSourceTrigger=PropertyChanged}" ToolTip="Nome do personagem" Padding="5,3" FontSize="10" Margin="0,0,4,0" />
+                                                    <TextBox Grid.Column="1" Text="{Binding Color, UpdateSourceTrigger=PropertyChanged}" ToolTip="Cor em hexadecimal, como #FFD45A" Padding="5,3" FontSize="10" Margin="0,0,4,0" />
+                                                    <TextBox Grid.Column="2" Text="{Binding Tolerance, UpdateSourceTrigger=PropertyChanged}" ToolTip="Tolerância 0–441" Padding="5,3" FontSize="10" Margin="0,0,4,0" />
+                                                    <Button Grid.Column="3" Content="×" Tag="{Binding}" Click="RemoveRuntimeColorRule_Click" Padding="6,2" FontSize="10" ToolTip="Remover regra" />
+                                                </Grid>
+                                            </DataTemplate>
+                                        </ItemsControl.ItemTemplate>
+                                    </ItemsControl>
+                                </StackPanel>
+                            </StackPanel>
+                                </Border>
+                            </StackPanel>
+                        </Expander>
+                    </StackPanel></ScrollViewer>
                 </Border>
-                <Border Grid.Column="2" Background="#101B2A" BorderBrush="{StaticResource BorderBrushSoft}" BorderThickness="1" CornerRadius="12" Padding="16">
+                        </avalonDock:LayoutAnchorable>
+                    </avalonDock:LayoutAnchorablePane>
+                    <avalonDock:LayoutAnchorablePane DockWidth="*">
+                        <avalonDock:LayoutAnchorable Title="Monitor da captura real" ContentId="capture-real-monitor" CanClose="True" CanHide="True" CanFloat="True" CanAutoHide="True">
+                <Border x:Name="RuntimeMonitorPanelContent" Background="#101B2A" BorderBrush="{StaticResource BorderBrushSoft}" BorderThickness="1" CornerRadius="12" Padding="16">
                     <Grid>
                         <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/><RowDefinition Height="*"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
                         <Grid>
                             <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
-                            <StackPanel><TextBlock Text="MONITOR DA CAPTURA" FontSize="10" FontWeight="Bold" Foreground="{StaticResource MutedBrush}"/><TextBlock x:Name="RuntimeStateText" Text="Aguardando seleção de uma janela." FontSize="15" FontWeight="SemiBold" Margin="0,5,0,0"/></StackPanel>
+                            <StackPanel><TextBlock Text="MONITOR DA CAPTURA" FontSize="10" FontWeight="Bold" Foreground="{StaticResource MutedBrush}"/><TextBlock x:Name="RuntimeStateText" Text="Aguardando iniciar a captura." FontSize="15" FontWeight="SemiBold" Margin="0,5,0,0"/></StackPanel>
                             <TextBlock x:Name="RuntimeFpsText" Grid.Column="1" Text="Alvo: Captura — · Análise — FPS" Foreground="{StaticResource TealBrush}" FontSize="11" FontWeight="Bold" VerticalAlignment="Center" />
                         </Grid>
                         <ProgressBar x:Name="RuntimeProgress" Grid.Row="1" Minimum="0" Maximum="100" Height="5" Background="#263A52" Foreground="{StaticResource TealBrush}" BorderThickness="0" Margin="0,13,0,12" />
                         <Grid Grid.Row="2">
                             <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/><RowDefinition Height="*"/></Grid.RowDefinitions>
-                            <TextBlock x:Name="RuntimeStatsText" Text="Frames 0 · OCR 0 · falas 0" FontSize="10" Foreground="{StaticResource MutedBrush}" Margin="0,0,0,9" />
-                            <TextBlock x:Name="RuntimePerfText" Grid.Row="1" Text="Real: captura — · análise — FPS · serviço —% CPU · DubSync —% GPU · — MB RAM" FontSize="10" Foreground="{StaticResource TealBrush}" TextWrapping="Wrap" Margin="0,0,0,8" />
-                            <ListBox x:Name="RuntimeEventList" Grid.Row="2" Background="#0C1523" BorderBrush="{StaticResource BorderBrushSoft}" BorderThickness="1" ScrollViewer.VerticalScrollBarVisibility="Auto">
-                                <ListBox.ItemTemplate><DataTemplate><TextBlock Text="{Binding DisplayLabel}" FontSize="11" TextWrapping="Wrap" Margin="4,5" /></DataTemplate></ListBox.ItemTemplate>
-                            </ListBox>
+                            <TextBlock x:Name="RuntimeStatsText" Text="Frames 0 · OCR 0 · falas 0" FontSize="11" Foreground="{StaticResource MutedBrush}" TextWrapping="Wrap" ToolTip="Resumo da sessão: quadros analisados, chamadas de OCR, falas encontradas e atividade atual." Margin="0,0,0,8" />
+                            <UniformGrid Grid.Row="1" Columns="4" Rows="2" Margin="-2,0,-2,7">
+                                <Border Background="#0C1523" BorderBrush="{StaticResource BorderBrushSoft}" BorderThickness="1" CornerRadius="6" Padding="7,5" Margin="2" ToolTip="Taxa real de quadros recebidos da janela do jogo."><StackPanel><TextBlock Text="CAPTURA REAL" FontSize="8" Foreground="{StaticResource MutedBrush}"/><TextBlock x:Name="RuntimeCaptureActualMetric" Text="— FPS" FontSize="12" FontWeight="SemiBold" Foreground="{StaticResource TealBrush}" Margin="0,2,0,0"/></StackPanel></Border>
+                                <Border Background="#0C1523" BorderBrush="{StaticResource BorderBrushSoft}" BorderThickness="1" CornerRadius="6" Padding="7,5" Margin="2" ToolTip="Taxa real de quadros enviados para análise."><StackPanel><TextBlock Text="ANÁLISE REAL" FontSize="8" Foreground="{StaticResource MutedBrush}"/><TextBlock x:Name="RuntimeAnalysisActualMetric" Text="— FPS" FontSize="12" FontWeight="SemiBold" Foreground="{StaticResource TealBrush}" Margin="0,2,0,0"/></StackPanel></Border>
+                                <Border Background="#0C1523" BorderBrush="{StaticResource BorderBrushSoft}" BorderThickness="1" CornerRadius="6" Padding="7,5" Margin="2" ToolTip="Tempo médio da detecção de mudanças antes do OCR."><StackPanel><TextBlock Text="DETECÇÃO" FontSize="8" Foreground="{StaticResource MutedBrush}"/><TextBlock x:Name="RuntimeDetectionMetric" Text="— ms" FontSize="12" FontWeight="SemiBold" Margin="0,2,0,0"/></StackPanel></Border>
+                                <Border Background="#0C1523" BorderBrush="{StaticResource BorderBrushSoft}" BorderThickness="1" CornerRadius="6" Padding="7,5" Margin="2" ToolTip="Tempo médio das chamadas de OCR realizadas."><StackPanel><TextBlock Text="OCR" FontSize="8" Foreground="{StaticResource MutedBrush}"/><TextBlock x:Name="RuntimeOcrMetric" Text="— ms" FontSize="12" FontWeight="SemiBold" Margin="0,2,0,0"/></StackPanel></Border>
+                                <Border Background="#0C1523" BorderBrush="{StaticResource BorderBrushSoft}" BorderThickness="1" CornerRadius="6" Padding="7,5" Margin="2" ToolTip="Uso de CPU informado pelo monitor da captura."><StackPanel><TextBlock Text="CPU" FontSize="8" Foreground="{StaticResource MutedBrush}"/><TextBlock x:Name="RuntimeCpuMetric" Text="— %" FontSize="12" FontWeight="SemiBold" Margin="0,2,0,0"/></StackPanel></Border>
+                                <Border Background="#0C1523" BorderBrush="{StaticResource BorderBrushSoft}" BorderThickness="1" CornerRadius="6" Padding="7,5" Margin="2" ToolTip="Uso de GPU atribuído ao DubSync."><StackPanel><TextBlock Text="GPU · DUBSYNC" FontSize="8" Foreground="{StaticResource MutedBrush}"/><TextBlock x:Name="RuntimeGpuMetric" Text="— %" FontSize="12" FontWeight="SemiBold" Margin="0,2,0,0"/></StackPanel></Border>
+                                <Border Background="#0C1523" BorderBrush="{StaticResource BorderBrushSoft}" BorderThickness="1" CornerRadius="6" Padding="7,5" Margin="2" ToolTip="Memória em uso pelo processo monitorado."><StackPanel><TextBlock Text="MEMÓRIA" FontSize="8" Foreground="{StaticResource MutedBrush}"/><TextBlock x:Name="RuntimeMemoryMetric" Text="— MB" FontSize="12" FontWeight="SemiBold" Margin="0,2,0,0"/></StackPanel></Border>
+                                <Border Background="#0C1523" BorderBrush="{StaticResource BorderBrushSoft}" BorderThickness="1" CornerRadius="6" Padding="7,5" Margin="2" ToolTip="Quadros substituídos antes de entrarem na análise configurada."><StackPanel><TextBlock Text="QUADROS PULADOS" FontSize="8" Foreground="{StaticResource MutedBrush}"/><TextBlock x:Name="RuntimeDroppedMetric" Text="0" FontSize="12" FontWeight="SemiBold" Margin="0,2,0,0"/></StackPanel></Border>
+                            </UniformGrid>
+                            <Border Grid.Row="2" Background="#0C1523" BorderBrush="{StaticResource BorderBrushSoft}" BorderThickness="1" CornerRadius="6" Padding="6" Margin="0,0,0,8">
+                                <Grid>
+                                    <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="*"/></Grid.RowDefinitions>
+                                    <TextBlock Text="RECORTE ATUAL DA ROI · SOMENTE LEGENDA" FontSize="9" FontWeight="Bold" Foreground="{StaticResource MutedBrush}" Margin="2,0,0,5" />
+                                    <Grid Grid.Row="1">
+                                        <Image x:Name="RuntimeRoiPreview" Stretch="Uniform" Visibility="Collapsed" SnapsToDevicePixels="True" />
+                                        <TextBlock x:Name="RuntimeRoiPreviewPlaceholder" Text="A prévia aparece quando houver um quadro e uma ROI de diálogo menor que a tela inteira." FontSize="10" Foreground="{StaticResource MutedBrush}" TextAlignment="Center" TextWrapping="Wrap" VerticalAlignment="Center" HorizontalAlignment="Center" Margin="8,0" />
+                                    </Grid>
+                                </Grid>
+                            </Border>
                         </Grid>
                         <StackPanel Grid.Row="3" Orientation="Horizontal" HorizontalAlignment="Right" Margin="0,12,0,0">
                             <Button x:Name="PauseRuntimeButton" Content="Ⅱ  Pausar" Click="PauseRuntimeCapture_Click" Padding="11,7" Margin="0,0,7,0" IsEnabled="False" />
-                            <Button x:Name="ResumeRuntimeButton" Content="▶  Retomar" Click="ResumeRuntimeCapture_Click" Padding="11,7" Margin="0,0,7,0" IsEnabled="False" />
+                            <Button x:Name="ResumeRuntimeButton" Content="▶  Retomar bloco salvo" Click="ResumeRuntimeCapture_Click" Padding="11,7" Margin="0,0,7,0" IsEnabled="False" ToolTip="Selecione uma janela atual do jogo. A confirmação mostra o ponto salvo; cancelar mantém a sessão e as falas intactas." />
                             <Button x:Name="StopRuntimeButton" Content="■  Encerrar" Click="StopRuntimeCapture_Click" Padding="11,7" IsEnabled="False" />
                         </StackPanel>
                     </Grid>
                 </Border>
-            </Grid>
-        </Border>
+                        </avalonDock:LayoutAnchorable>
+                    </avalonDock:LayoutAnchorablePane>
+                </avalonDock:LayoutPanel>
+            </avalonDock:LayoutRoot>
+        </avalonDock:DockingManager>
     </Grid>
 </UserControl>

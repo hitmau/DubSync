@@ -4,19 +4,80 @@ using System.Text.RegularExpressions;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Media.Imaging;
+using DubSync.Desktop.Models;
 using DubSync.Desktop.Services;
 using Microsoft.Win32;
 
 namespace DubSync.Desktop.Views;
 
+public enum ProjectDialogMode
+{
+    Create,
+    Edit,
+    Duplicate
+}
+
 public partial class CreateProjectWindow : Window
 {
     private string? _coverData;
 
-    public bool OpenAfterCreate => OpenAfterCreateInput.IsChecked == true;
+    public ProjectDialogMode Mode { get; }
+    public bool OpenAfterCreate => Mode != ProjectDialogMode.Edit && OpenAfterCreateInput.IsChecked == true;
     public ProjectCreateRequest? Request { get; private set; }
 
-    public CreateProjectWindow() => InitializeComponent();
+    public CreateProjectWindow() : this(null, ProjectDialogMode.Create) { }
+
+    public CreateProjectWindow(ProjectSummary? project, ProjectDialogMode mode)
+    {
+        InitializeComponent();
+        Mode = mode;
+        if (project is not null)
+            ConfigureFromProject(project);
+    }
+
+    private void ConfigureFromProject(ProjectSummary project)
+    {
+        NameInput.Text = Mode == ProjectDialogMode.Duplicate ? $"{project.Name} - cópia" : project.Name;
+        GameTitleInput.Text = project.GameTitle;
+        GameVersionInput.Text = project.GameVersion ?? "";
+        PlatformInput.Text = project.Platform;
+        OriginalLanguageInput.Text = project.OriginalLanguage;
+        CaptureLanguageInput.Text = project.CaptureLanguage;
+        DubLanguageInput.Text = project.DubLanguage;
+        NotesInput.Text = project.Notes;
+        NarrativeInput.SelectedItem = NarrativeInput.Items
+            .OfType<ComboBoxItem>()
+            .FirstOrDefault(item => string.Equals(item.Tag?.ToString(), project.NarrativeType, StringComparison.OrdinalIgnoreCase))
+            ?? NarrativeInput.Items.OfType<ComboBoxItem>().Last();
+
+        if (Mode == ProjectDialogMode.Edit)
+        {
+            Title = "Editar informações · DubSync";
+            EyebrowText.Text = "CONFIGURAÇÕES DO PROJETO";
+            TitleText.Text = "Editar informações";
+            SubtitleText.Text = "Atualize os dados que identificam e organizam este projeto.";
+            SubmitButton.Content = "Salvar alterações";
+            OpenAfterCreateInput.Visibility = Visibility.Collapsed;
+            if (!string.IsNullOrWhiteSpace(project.CoverUrl))
+            {
+                try
+                {
+                    CoverPreview.Source = new BitmapImage(new Uri(project.CoverUrl));
+                    CoverPreview.Visibility = Visibility.Visible;
+                    CoverHint.Visibility = Visibility.Collapsed;
+                }
+                catch (UriFormatException) { }
+            }
+        }
+        else
+        {
+            Title = "Duplicar configuração · DubSync";
+            EyebrowText.Text = "NOVO PROJETO A PARTIR DE MODELO";
+            TitleText.Text = "Duplicar configuração";
+            SubtitleText.Text = "Ajuste os dados para criar outro projeto; o original e suas sessões permanecem intactos.";
+            SubmitButton.Content = "Criar projeto";
+        }
+    }
 
     private void ChooseCover_Click(object sender, RoutedEventArgs e)
     {
@@ -86,6 +147,7 @@ public partial class CreateProjectWindow : Window
             OriginalLanguage = original,
             CaptureLanguage = capture,
             DubLanguage = dub,
+            Notes = NotesInput.Text.Trim(),
             CoverData = _coverData
         };
         DialogResult = true;
@@ -108,6 +170,7 @@ public partial class CreateProjectWindow : Window
             if (char.IsLetterOrDigit(character)) builder.Append(char.ToLowerInvariant(character));
             else if (builder.Length > 0 && builder[^1] != '-') builder.Append('-');
         }
-        return builder.ToString().Trim('-');
+        var slug = builder.ToString().Trim('-');
+        return slug.Length > 96 ? slug[..96].TrimEnd('-') : slug;
     }
 }

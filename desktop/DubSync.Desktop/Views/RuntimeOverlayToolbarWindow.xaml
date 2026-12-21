@@ -3,11 +3,12 @@
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         Title="DubSync · Ferramentas de captura"
         WindowStyle="None" ResizeMode="NoResize" AllowsTransparency="True"
-        Background="Transparent" Topmost="True" ShowInTaskbar="False"
+        Background="Transparent" Topmost="True" ShowInTaskbar="False" ShowActivated="False"
         SizeToContent="WidthAndHeight">
     <Border x:Name="Chrome" Background="#F21A2637" BorderBrush="#FF41617E"
             BorderThickness="1" CornerRadius="9" Padding="4">
-        <DockPanel LastChildFill="True">
+        <Grid>
+            <DockPanel x:Name="ExpandedContent" LastChildFill="True">
             <TextBlock x:Name="StatusLabel" DockPanel.Dock="Bottom" Text="Captura Real"
                        Foreground="#FFCFDDED" FontSize="9" TextWrapping="Wrap"
                        Width="132" Margin="2,5,2,2" />
@@ -16,7 +17,58 @@
                 <TextBlock x:Name="GripGlyph" Text="⋮⋮" HorizontalAlignment="Center"
                            VerticalAlignment="Center" Foreground="#FFAFC5D9" FontSize="13" />
             </Border>
-            <StackPanel x:Name="ButtonStack" Orientation="Vertical" />
-        </DockPanel>
+            <Button x:Name="DockButton" DockPanel.Dock="Left" Content="◀" Width="22" Height="28"
+                    Padding="0" Margin="2" Visibility="Collapsed" Click="DockButton_Click"
+                    ToolTip="Recolher para a borda do monitor" />
+            <StackPanel>
+                <StackPanel x:Name="ButtonStack" Orientation="Vertical">
+                    <Grid x:Name="UtilityButtonGrid" Width="40" Height="54" Margin="2" Visibility="Collapsed">
+                    <Grid.RowDefinitions><RowDefinition Height="*"/><RowDefinition Height="*"/><RowDefinition Height="*"/></Grid.RowDefinitions>
+                    <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
+                    <Button x:Name="LabelsUtilityButton" Content="Aa" FontSize="9" Padding="0" Margin="1"
+                            Click="LabelsUtilityButton_Click" ToolTip="Mostrar ou ocultar os nomes abaixo dos botões" />
+                    <Button x:Name="OrientationUtilityButton" Grid.Column="1" Content="↔" FontSize="11" Padding="0" Margin="1"
+                            Click="OrientationUtilityButton_Click" ToolTip="Alternar a barra compacta entre horizontal e vertical" />
+                    <Button x:Name="FramesUtilityButton" Grid.Row="1" Content="◉" FontSize="10" Padding="0" Margin="1"
+                            Click="FramesUtilityButton_Click" ToolTip="Ocultar molduras sem desativar a leitura OCR" />
+                    <Button x:Name="CaptionUtilityButton" Grid.Row="1" Grid.Column="1" Content="CC" FontSize="8" Padding="0" Margin="1"
+                            Click="CaptionUtilityButton_Click" ToolTip="Ocultar ou mostrar a legenda encontrada" />
+                    <Button x:Name="MonitorUtilityButton" Grid.Row="2" Content="▥" FontSize="10" Padding="0" Margin="1"
+                            Click="MonitorUtilityButton_Click" ToolTip="Mostrar ou ocultar o monitor compacto da captura" />
+                    <Button x:Name="MainAppUtilityButton" Grid.Row="2" Grid.Column="1" Content="▣" FontSize="10" Padding="0" Margin="1"
+                            Click="MainAppUtilityButton_Click" ToolTip="Mostrar ou ocultar o app principal" />
+                    </Grid>
+                </StackPanel>
+                <Border x:Name="SettingsPanel" Background="#FF142235" BorderBrush="#FF41617E"
+                        BorderThickness="1" CornerRadius="6" Padding="8" Margin="2,4,2,2"
+                        Visibility="Collapsed">
+                    <StackPanel>
+                        <CheckBox x:Name="ShowButtonLabelsToggle" Content="Mostrar nome dos botões"
+                                  Foreground="#FFCFDDED" FontSize="11" Margin="1,0,0,6" />
+                        <Grid>
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="Auto" />
+                                <ColumnDefinition Width="*" />
+                                <ColumnDefinition Width="Auto" />
+                            </Grid.ColumnDefinitions>
+                            <TextBlock Text="Opacidade" Foreground="#FFCFDDED" FontSize="10"
+                                       VerticalAlignment="Center" Margin="0,0,6,0" />
+                            <Slider x:Name="ToolbarOpacitySlider" Grid.Column="1" Minimum="35" Maximum="100"
+                                    Value="94" TickFrequency="5" IsSnapToTickEnabled="False"
+                                    VerticalAlignment="Center" ToolTip="Opacidade da barra flutuante." />
+                            <TextBlock x:Name="ToolbarOpacityText" Grid.Column="2" Text="94%"
+                                       Foreground="#FF7EDBCB" FontSize="10" VerticalAlignment="Center"
+                                       MinWidth="34" TextAlignment="Right" Margin="5,0,0,0" />
+                        </Grid>
+                        <TextBlock x:Name="ButtonFontSizeText" Foreground="#FF9BB2CA" FontSize="9"
+                                   Margin="1,5,0,0" />
+                    </StackPanel>
+                </Border>
+            </StackPanel>
+            </DockPanel>
+            <Button x:Name="DockedIconButton" Width="40" Height="40" Padding="5" Margin="0"
+                    HorizontalAlignment="Center" VerticalAlignment="Center" Visibility="Collapsed"
+                    Click="DockedIconButton_Click" ToolTip="Restaurar a barra compacta" />
+        </Grid>
     </Border>
 </Window>

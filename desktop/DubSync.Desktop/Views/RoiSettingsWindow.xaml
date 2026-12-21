@@ -1,0 +1,169 @@
+<Window x:Class="DubSync.Desktop.Views.RoiSettingsWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        xmlns:models="clr-namespace:DubSync.Desktop.Models"
+        xmlns:local="clr-namespace:DubSync.Desktop.Views"
+        Title="Configurar região de diálogo" Width="820" Height="690" MinWidth="720" MinHeight="590"
+        WindowStartupLocation="CenterOwner" ResizeMode="CanResize" Background="#0D1725" Foreground="#E9F0FA">
+    <Window.Resources>
+        <local:HexColorBrushConverter x:Key="HexColorBrushConverter" />
+        <local:PhotoBytesImageConverter x:Key="PhotoBytesImageConverter" />
+        <Style TargetType="TextBlock"><Setter Property="Foreground" Value="#E9F0FA"/><Setter Property="FontFamily" Value="Segoe UI"/></Style>
+        <Style TargetType="TextBox"><Setter Property="Foreground" Value="#E9F0FA"/><Setter Property="Background" Value="#0C1523"/><Setter Property="BorderBrush" Value="#304763"/><Setter Property="Padding" Value="9,7"/><Setter Property="FontSize" Value="12"/></Style>
+        <Style TargetType="Button"><Setter Property="Foreground" Value="#E9F0FA"/><Setter Property="Background" Value="#17283D"/><Setter Property="BorderBrush" Value="#304763"/><Setter Property="BorderThickness" Value="1"/><Setter Property="Padding" Value="11,7"/><Setter Property="FontSize" Value="11"/><Setter Property="FontWeight" Value="SemiBold"/><Setter Property="Cursor" Value="Hand"/></Style>
+        <Style TargetType="CheckBox"><Setter Property="Foreground" Value="#E9F0FA"/><Setter Property="FontSize" Value="12"/><Setter Property="FontWeight" Value="SemiBold"/><Setter Property="Margin" Value="0,4"/></Style>
+        <Style TargetType="ComboBox"><Setter Property="Foreground" Value="#E9F0FA"/><Setter Property="Background" Value="#0C1523"/><Setter Property="BorderBrush" Value="#304763"/><Setter Property="Padding" Value="7,5"/><Setter Property="FontSize" Value="11"/></Style>
+        <DataTemplate x:Key="LifetimeTemplate">
+            <Grid Margin="0,3"><Grid.ColumnDefinitions><ColumnDefinition Width="2*"/><ColumnDefinition Width="*"/><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+                <ComboBox ItemsSource="{x:Static models:CaptureRoiLifetimeWindow.ModeOptions}" DisplayMemberPath="Label" SelectedValuePath="Value" SelectedValue="{Binding Mode, UpdateSourceTrigger=PropertyChanged}" Margin="0,0,6,0"/>
+                <TextBox Grid.Column="1" Text="{Binding Start, UpdateSourceTrigger=PropertyChanged}" Margin="0,0,6,0" ToolTip="Início em segundos"/>
+                <TextBox Grid.Column="2" Text="{Binding End, UpdateSourceTrigger=PropertyChanged}" Margin="0,0,6,0" ToolTip="Fim em segundos"/>
+                <Button Grid.Column="3" Content="×" Padding="9,4" Click="RemoveLifetime_Click" ToolTip="Remover janela"/>
+            </Grid>
+        </DataTemplate>
+        <DataTemplate x:Key="MotionTemplate">
+            <Border Background="#101B2B" BorderBrush="#253A55" BorderThickness="1" CornerRadius="7" Padding="9" Margin="0,3">
+                <StackPanel>
+                    <Grid><Grid.ColumnDefinitions><ColumnDefinition Width="1.7*"/><ColumnDefinition Width="*"/><ColumnDefinition Width="*"/><ColumnDefinition Width="*"/><ColumnDefinition Width="*"/><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+                        <ComboBox ItemsSource="{x:Static models:CaptureRoiMotionKeyframe.ModeOptions}" DisplayMemberPath="Label" SelectedValuePath="Value" SelectedValue="{Binding Mode, UpdateSourceTrigger=PropertyChanged}" Margin="0,0,4,0"/>
+                        <TextBox Grid.Column="1" Text="{Binding Time, UpdateSourceTrigger=PropertyChanged}" Margin="0,0,4,0" ToolTip="Tempo em segundos"/>
+                        <TextBox Grid.Column="2" Text="{Binding X, UpdateSourceTrigger=PropertyChanged}" Margin="0,0,4,0" ToolTip="X (%)"/>
+                        <TextBox Grid.Column="3" Text="{Binding Y, UpdateSourceTrigger=PropertyChanged}" Margin="0,0,4,0" ToolTip="Y (%)"/>
+                        <TextBox Grid.Column="4" Text="{Binding Width, UpdateSourceTrigger=PropertyChanged}" Margin="0,0,4,0" ToolTip="Largura (%)"/>
+                        <TextBox Grid.Column="5" Text="{Binding Height, UpdateSourceTrigger=PropertyChanged}" Margin="0,0,4,0" ToolTip="Altura (%)"/>
+                        <Button Grid.Column="6" Content="×" Padding="9,4" Click="RemoveMotion_Click" ToolTip="Remover posição"/>
+                    </Grid>
+                    <TextBlock Text="Modo de tempo · tempo (s) · X (%) · Y (%) · largura (%) · altura (%)" FontSize="9" Foreground="#9BAEC5" Margin="1,5,0,0"/>
+                </StackPanel>
+            </Border>
+        </DataTemplate>
+        <DataTemplate x:Key="ColorRuleTemplate">
+            <Grid Margin="0,3"><Grid.ColumnDefinitions><ColumnDefinition Width="2*"/><ColumnDefinition Width="Auto"/><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/><ColumnDefinition Width="58"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+                <TextBox Text="{Binding Name, UpdateSourceTrigger=PropertyChanged}" Margin="0,0,6,0" ToolTip="Personagem identificado por esta cor"/>
+                <TextBlock Grid.Column="1" Text="Cor" VerticalAlignment="Center" Margin="0,0,5,0" Foreground="#9BAEC5"/>
+                <TextBox Grid.Column="2" Text="{Binding Color, UpdateSourceTrigger=PropertyChanged}" Margin="0,0,6,0" ToolTip="Cor hexadecimal, por exemplo #FFFFFF"/>
+                <TextBlock Grid.Column="3" Text="±" VerticalAlignment="Center" Margin="0,0,5,0" Foreground="#9BAEC5" ToolTip="Tolerância de cor"/>
+                <TextBox Grid.Column="4" Text="{Binding Tolerance, UpdateSourceTrigger=PropertyChanged}" ToolTip="Distância permitida da cor HEX (0–441)" Padding="6,5" Margin="0,0,6,0"/>
+                <Button Grid.Column="5" Content="×" Padding="9,4" Click="RemoveColorRule_Click" ToolTip="Remover regra"/>
+            </Grid>
+        </DataTemplate>
+        <DataTemplate x:Key="CharacterTemplate">
+            <Border Background="#152337" BorderBrush="#304763" BorderThickness="1" CornerRadius="8" Padding="10" Margin="0,4">
+                <StackPanel>
+                    <Grid><Grid.ColumnDefinitions><ColumnDefinition Width="42"/><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+                        <Grid Width="34" Height="34" VerticalAlignment="Center"><Border CornerRadius="17" Background="{Binding Color, Converter={StaticResource HexColorBrushConverter}}"><TextBlock Text="{Binding Initial}" HorizontalAlignment="Center" VerticalAlignment="Center" FontWeight="Bold"/></Border><Image Source="{Binding PhotoData, Converter={StaticResource PhotoBytesImageConverter}}" Stretch="UniformToFill" Clip="M 0,17 A 17,17 0 1 1 34,17 A 17,17 0 1 1 0,17"/></Grid>
+                        <TextBox Grid.Column="1" Text="{Binding Name, UpdateSourceTrigger=PropertyChanged}" VerticalAlignment="Center" Margin="0,0,6,0" ToolTip="Nome detectado do personagem"/>
+                        <Button Grid.Column="2" Content="×" Padding="9,5" Click="RemoveCharacter_Click" ToolTip="Excluir se não houver legendas vinculadas"/>
+                    </Grid>
+                    <TextBlock Text="Alias interno (opcional)" FontSize="10" Foreground="#9BAEC5" Margin="0,8,0,3"/>
+                    <TextBox Text="{Binding Alias, UpdateSourceTrigger=PropertyChanged}" ToolTip="Nome usado nos vínculos dentro do DubSync"/>
+                    <TextBlock Text="Voz do personagem" FontSize="10" Foreground="#9BAEC5" Margin="0,8,0,3"/>
+                    <Button Content="✓ Confirmar nome e liberar escolha de voz" Click="VerifyCharacterIdentity_Click" Padding="8,5" HorizontalAlignment="Left" Margin="0,0,0,4"
+                            IsEnabled="{Binding IdentityVerificationEnabled}">
+                        <Button.Style>
+                            <Style TargetType="Button" BasedOn="{StaticResource {x:Type Button}}">
+                                <Setter Property="Visibility" Value="Visible"/>
+                                <Style.Triggers>
+                                    <DataTrigger Binding="{Binding DubbingNameVerified}" Value="True">
+                                        <Setter Property="Visibility" Value="Collapsed"/>
+                                    </DataTrigger>
+                                    <DataTrigger Binding="{Binding IdentityVerificationEnabled}" Value="False">
+                                        <Setter Property="Visibility" Value="Collapsed"/>
+                                    </DataTrigger>
+                                </Style.Triggers>
+                            </Style>
+                        </Button.Style>
+                        <Button.ToolTip>Confirma que o nome reconhecido corresponde a este personagem. Depois disso, você poderá escolher um perfil vocal.</Button.ToolTip>
+                    </Button>
+                    <ComboBox ItemsSource="{Binding VoiceOptions}" DisplayMemberPath="DisplayLabel" SelectedValuePath="VoiceProfileId"
+                              SelectedValue="{Binding SelectedVoiceProfileId, UpdateSourceTrigger=PropertyChanged}"
+                              IsEnabled="{Binding VoiceSelectionEnabled}" ToolTip="Escolha o perfil de voz padrão usado na Dublagem para este personagem."/>
+                    <TextBlock Text="{Binding VoiceMappingMessage}" FontSize="9" Foreground="#9BAEC5" TextWrapping="Wrap" Margin="1,3,0,0"/>
+                    <Grid Margin="0,7,0,0"><Grid.ColumnDefinitions><ColumnDefinition Width="Auto"/><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
+                        <TextBlock Text="Cor" Foreground="#9BAEC5" VerticalAlignment="Center" Margin="0,0,6,0"/><TextBox Grid.Column="1" Text="{Binding Color, UpdateSourceTrigger=PropertyChanged}" Margin="0,0,10,0" ToolTip="Cor hexadecimal do personagem"/>
+                        <TextBlock Grid.Column="2" Text="Foto" Foreground="#9BAEC5" VerticalAlignment="Center" Margin="0,0,6,0"/><StackPanel Grid.Column="3" Orientation="Horizontal"><Button Content="Anexar foto" Padding="8,5" Click="AttachPhoto_Click"/><TextBlock Text="{Binding PhotoName}" Foreground="#9BAEC5" VerticalAlignment="Center" Margin="7,0,0,0" TextTrimming="CharacterEllipsis"/></StackPanel>
+                    </Grid>
+                    <TextBlock Text="Observações" FontSize="10" Foreground="#9BAEC5" Margin="0,7,0,3"/>
+                    <TextBox Text="{Binding Notes, UpdateSourceTrigger=PropertyChanged}" AcceptsReturn="True" MinHeight="48" TextWrapping="Wrap" ToolTip="Observações específicas do personagem"/>
+                    <StackPanel Orientation="Horizontal" Margin="0,7,0,0"><Button Content="Anexar MP3 / WAV" Padding="8,5" Click="AttachAudio_Click"/><TextBlock Text="{Binding SampleMp3Name}" Foreground="#9BAEC5" VerticalAlignment="Center" Margin="8,0,0,0"/></StackPanel>
+                </StackPanel>
+            </Border>
+        </DataTemplate>
+    </Window.Resources>
+    <Grid Margin="10">
+        <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/><RowDefinition Height="*"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
+        <StackPanel Margin="16,10,16,12"><TextBlock Text="REGIÃO DE DIÁLOGO" FontSize="9" Foreground="#9BAEC5"/><TextBlock x:Name="TitleText" Text="Configurar ROI" FontSize="20" FontWeight="Bold" Margin="0,4,0,0"/></StackPanel>
+        <Border Grid.Row="1" BorderBrush="#304763" BorderThickness="0,1,0,1" Background="#101B2B" Padding="10,6">
+            <StackPanel Orientation="Horizontal">
+                <Button x:Name="LifetimeTab" Content="Tempo de vida" Tag="lifetime" Click="Tab_Click" Margin="0,0,6,0"/>
+                <Button x:Name="CharacterTab" Content="Personagem" Tag="character" Click="Tab_Click" Margin="0,0,6,0"/>
+                <Button x:Name="MotionTab" Content="Movimento" Tag="motion" Click="Tab_Click"/>
+            </StackPanel>
+        </Border>
+        <ScrollViewer Grid.Row="2" VerticalScrollBarVisibility="Auto" Padding="16,12">
+            <Grid>
+                <StackPanel x:Name="LifetimePage" Visibility="Collapsed">
+                    <CheckBox Content="Limitar esta ROI a períodos específicos" IsChecked="{Binding LifetimeEnabled, UpdateSourceTrigger=PropertyChanged}"/>
+                    <TextBlock Text="As janelas podem ser relativas ao bloco atual ou usar o tempo do vídeo completo." Foreground="#9BAEC5" TextWrapping="Wrap" FontSize="11" Margin="0,3,0,12"/>
+                    <Grid><Grid.ColumnDefinitions><ColumnDefinition Width="2*"/><ColumnDefinition Width="*"/><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+                        <TextBlock Text="Base de tempo" FontSize="10" Foreground="#9BAEC5"/><TextBlock Grid.Column="1" Text="Início (s)" FontSize="10" Foreground="#9BAEC5"/><TextBlock Grid.Column="2" Text="Fim (s)" FontSize="10" Foreground="#9BAEC5"/>
+                    </Grid>
+                    <ItemsControl x:Name="LifetimeRows" ItemsSource="{Binding LifetimeWindows}" ItemTemplate="{StaticResource LifetimeTemplate}"/>
+                    <Button Content="＋  Adicionar período" HorizontalAlignment="Left" Margin="0,8,0,0" Click="AddLifetime_Click"/>
+                </StackPanel>
+
+                <StackPanel x:Name="CharacterPage" Visibility="Collapsed">
+                    <CheckBox Content="Ler nome em uma área separada da legenda" IsChecked="{Binding SpeakerEnabled, UpdateSourceTrigger=PropertyChanged}"/>
+                    <TextBlock Text="Use a área separada quando o nome aparece fora da fala. Para nomes dentro da legenda, escolha abaixo a detecção pelo divisor, pela cor do texto, ou ambas. As duas opções não dependem desta área." Foreground="#9BAEC5" TextWrapping="Wrap" FontSize="11" Margin="0,2,0,12"/>
+                    <Border Background="#0C1523" BorderBrush="#304763" BorderThickness="1" CornerRadius="8" Padding="11" Margin="0,0,0,10">
+                        <StackPanel>
+                            <CheckBox Content="Detectar personagem pelo divisor no texto da legenda" IsChecked="{Binding CharacterDetectionEnabled, UpdateSourceTrigger=PropertyChanged}"/>
+                            <Grid Margin="20,0,0,0">
+                                <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+                                <TextBlock Text="Ao ativar, identifica o nome antes do divisor e separa a fala automaticamente." Foreground="#9BAEC5" FontSize="10" VerticalAlignment="Center" TextWrapping="Wrap" Margin="0,0,8,0"/>
+                                <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center" Margin="10,0,0,0">
+                                    <TextBlock Text="Divisor" Foreground="#9BAEC5" FontSize="10" VerticalAlignment="Center" Margin="0,0,6,0"/>
+                                    <TextBox Text="{Binding CharacterDelimiter, UpdateSourceTrigger=PropertyChanged}" Width="44" MaxLength="1" Padding="7,4"
+                                             IsEnabled="{Binding CharacterDetectionEnabled}" ToolTip="Um caractere; o primeiro encontrado divide o nome da fala."/>
+                                </StackPanel>
+                            </Grid>
+                            <TextBlock Text="Exemplo: ‘Mauricio: Como está você?’ identifica Mauricio e guarda ‘Como está você?’ como fala. O texto original do OCR continua preservado." Foreground="#9BAEC5" FontSize="10" TextWrapping="Wrap" Margin="20,3,0,10"/>
+                        </StackPanel>
+                    </Border>
+                    <Border Background="#0C1523" BorderBrush="#304763" BorderThickness="1" CornerRadius="8" Padding="11" Margin="0,0,0,10">
+                        <StackPanel>
+                            <CheckBox Content="Detectar personagem pela cor do texto da legenda" IsChecked="{Binding CharacterColorDetectionEnabled, UpdateSourceTrigger=PropertyChanged}"/>
+                            <TextBlock Text="Ative para associar uma cor de letra a cada personagem. A cor é analisada diretamente no texto encontrado dentro desta ROI de legenda; não exige divisor nem uma área separada para o nome." Foreground="#9BAEC5" FontSize="10" TextWrapping="Wrap" Margin="0,2,0,8"/>
+                            <Grid><Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions><TextBlock Text="Personagem e cor da letra" Foreground="#9BAEC5" FontSize="10" VerticalAlignment="Center"/><Button Grid.Column="1" Content="＋ Adicionar cor" Padding="9,5" Click="AddColorRule_Click" IsEnabled="{Binding CharacterColorDetectionEnabled}"/></Grid>
+                            <ItemsControl x:Name="ColorRules" ItemsSource="{Binding ColorRules}" ItemTemplate="{StaticResource ColorRuleTemplate}" IsEnabled="{Binding CharacterColorDetectionEnabled}"/>
+                        </StackPanel>
+                    </Border>
+                    <TextBlock Text="Posição da área do nome (%)" FontSize="11" FontWeight="SemiBold" Margin="0,0,0,7"/>
+                    <Grid><Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="12"/><ColumnDefinition Width="*"/><ColumnDefinition Width="12"/><ColumnDefinition Width="*"/><ColumnDefinition Width="12"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
+                        <StackPanel><TextBlock Text="X (%)" FontSize="10" Foreground="#9BAEC5"/><TextBox Text="{Binding SpeakerRegion.X, UpdateSourceTrigger=PropertyChanged}" Margin="0,3,0,0"/></StackPanel>
+                        <StackPanel Grid.Column="2"><TextBlock Text="Y (%)" FontSize="10" Foreground="#9BAEC5"/><TextBox Text="{Binding SpeakerRegion.Y, UpdateSourceTrigger=PropertyChanged}" Margin="0,3,0,0"/></StackPanel>
+                        <StackPanel Grid.Column="4"><TextBlock Text="Largura (%)" FontSize="10" Foreground="#9BAEC5"/><TextBox Text="{Binding SpeakerRegion.Width, UpdateSourceTrigger=PropertyChanged}" Margin="0,3,0,0"/></StackPanel>
+                        <StackPanel Grid.Column="6"><TextBlock Text="Altura (%)" FontSize="10" Foreground="#9BAEC5"/><TextBox Text="{Binding SpeakerRegion.Height, UpdateSourceTrigger=PropertyChanged}" Margin="0,3,0,0"/></StackPanel>
+                    </Grid>
+                    <Button Content="♢ Marcar área do nome na prévia" HorizontalAlignment="Left" Margin="0,9,0,14" Click="MarkSpeakerRegion_Click"/>
+                    <Grid><Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions><StackPanel><TextBlock Text="Personagens vinculados" FontSize="11" FontWeight="Bold"/><TextBlock x:Name="ProfileStatus" Text="Perfis carregados desta região" Foreground="#9BAEC5" FontSize="9" Margin="0,3,0,0"/></StackPanel><Button Grid.Column="1" Content="＋ Adicionar personagem" Click="AddCharacter_Click"/></Grid>
+                    <ItemsControl x:Name="Characters" ItemsSource="{Binding}" ItemTemplate="{StaticResource CharacterTemplate}" Margin="0,5,0,0"/>
+                </StackPanel>
+
+                <StackPanel x:Name="MotionPage" Visibility="Collapsed">
+                    <CheckBox Content="Acompanhar esta área conforme ela se move no vídeo" IsChecked="{Binding MotionEnabled, UpdateSourceTrigger=PropertyChanged}"/>
+                    <TextBlock Text="Adicione posições-chave para ajustar a ROI em diferentes tempos. A interpolação entre as posições é aplicada durante a análise." Foreground="#9BAEC5" TextWrapping="Wrap" FontSize="11" Margin="0,3,0,12"/>
+                    <ItemsControl x:Name="MotionRows" ItemsSource="{Binding MotionKeyframes}" ItemTemplate="{StaticResource MotionTemplate}"/>
+                    <Button Content="＋  Adicionar posição" HorizontalAlignment="Left" Margin="0,8,0,0" Click="AddMotion_Click"/>
+                </StackPanel>
+            </Grid>
+        </ScrollViewer>
+        <Border Grid.Row="3" BorderBrush="#304763" BorderThickness="0,1,0,0" Padding="12,10" Background="#101B2B">
+            <Grid><Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+                <TextBlock x:Name="ErrorText" Foreground="#FF888E" FontSize="10" VerticalAlignment="Center" TextWrapping="Wrap"/>
+                <Button Grid.Column="1" Content="Cancelar" Click="Cancel_Click" Margin="0,0,8,0"/>
+                <Button Grid.Column="2" Content="Aplicar à próxima análise" Background="#1976D2" BorderBrush="#398FE5" Click="Apply_Click"/>
+            </Grid>
+        </Border>
+    </Grid>
+</Window>

@@ -1,0 +1,352 @@
+<UserControl x:Class="DubSync.Desktop.Views.IntegrationView"
+             xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             Background="Transparent" Loaded="View_Loaded">
+    <UserControl.Resources>
+        <Style x:Key="IntCard" TargetType="Border">
+            <Setter Property="Background" Value="{StaticResource SurfaceBrush}"/>
+            <Setter Property="BorderBrush" Value="{StaticResource BorderBrushSoft}"/>
+            <Setter Property="BorderThickness" Value="1"/>
+            <Setter Property="CornerRadius" Value="12"/>
+            <Setter Property="Padding" Value="18,16"/>
+        </Style>
+        <Style x:Key="IntBadge" TargetType="Border">
+            <Setter Property="Width" Value="30"/><Setter Property="Height" Value="30"/>
+            <Setter Property="CornerRadius" Value="8"/><Setter Property="Margin" Value="0,0,10,0"/>
+        </Style>
+        <Style x:Key="IntBadgeText" TargetType="TextBlock">
+            <Setter Property="FontSize" Value="14"/><Setter Property="FontWeight" Value="Bold"/>
+            <Setter Property="HorizontalAlignment" Value="Center"/><Setter Property="VerticalAlignment" Value="Center"/>
+        </Style>
+        <Style x:Key="IntCardTitle" TargetType="TextBlock">
+            <Setter Property="Foreground" Value="{StaticResource TextBrush}"/>
+            <Setter Property="FontSize" Value="15"/><Setter Property="FontWeight" Value="SemiBold"/>
+            <Setter Property="VerticalAlignment" Value="Center"/>
+        </Style>
+        <Style x:Key="IntLabel" TargetType="TextBlock">
+            <Setter Property="FontSize" Value="10.5"/><Setter Property="Foreground" Value="{StaticResource MutedBrush}"/>
+            <Setter Property="Margin" Value="0,0,0,4"/>
+        </Style>
+        <Style x:Key="IntValue" TargetType="TextBlock">
+            <Setter Property="Foreground" Value="{StaticResource TextBrush}"/>
+            <Setter Property="FontSize" Value="13"/><Setter Property="FontWeight" Value="SemiBold"/>
+            <Setter Property="TextWrapping" Value="Wrap"/>
+        </Style>
+        <Style x:Key="IntHint" TargetType="TextBlock">
+            <Setter Property="FontSize" Value="11"/><Setter Property="Foreground" Value="{StaticResource MutedBrush}"/>
+            <Setter Property="TextWrapping" Value="Wrap"/>
+        </Style>
+        <Style x:Key="IntTab" TargetType="RadioButton">
+            <Setter Property="Foreground" Value="{StaticResource MutedBrush}"/>
+            <Setter Property="Cursor" Value="Hand"/>
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="RadioButton">
+                        <Border x:Name="Bd" Background="Transparent" CornerRadius="8" Padding="14,8" Margin="0,0,4,0">
+                            <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center" TextElement.FontSize="12.5" TextElement.FontWeight="SemiBold"/>
+                        </Border>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="Bd" Property="Background" Value="#17283D"/><Setter Property="Foreground" Value="{StaticResource TextBrush}"/></Trigger>
+                            <Trigger Property="IsChecked" Value="True"><Setter TargetName="Bd" Property="Background" Value="#1B4776"/><Setter Property="Foreground" Value="White"/></Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+        <Style x:Key="IntInput" TargetType="TextBox">
+            <Setter Property="Padding" Value="8,6"/><Setter Property="VerticalContentAlignment" Value="Center"/>
+        </Style>
+    </UserControl.Resources>
+
+    <Grid Margin="22,18,22,18">
+        <Grid.RowDefinitions>
+            <RowDefinition Height="Auto"/><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/><RowDefinition Height="*"/><RowDefinition Height="Auto"/>
+        </Grid.RowDefinitions>
+
+        <!-- Header -->
+        <Grid Margin="0,0,0,14">
+            <Grid.ColumnDefinitions><ColumnDefinition Width="Auto"/><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+            <Border Width="58" Height="58" CornerRadius="12" ClipToBounds="True" Background="#14243A" Margin="0,0,14,0">
+                <Grid>
+                    <TextBlock Text="◈" FontSize="24" Foreground="{StaticResource TealBrush}" HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                    <Image x:Name="CoverImage" Stretch="UniformToFill"/>
+                </Grid>
+            </Border>
+            <StackPanel Grid.Column="1" VerticalAlignment="Center">
+                <TextBlock Text="INTEGRAÇÃO COM O JOGO" FontSize="10" FontWeight="Bold" Foreground="{StaticResource TealBrush}"/>
+                <StackPanel Orientation="Horizontal" Margin="0,3,0,2">
+                    <TextBlock x:Name="GameTitle" Text="Jogo" FontSize="25" FontWeight="Bold"/>
+                    <Ellipse x:Name="HeroDot" Width="9" Height="9" Fill="#E6B75A" Margin="10,4,0,0" VerticalAlignment="Center"/>
+                </StackPanel>
+                <TextBlock x:Name="GameSubtitle" Text="Plataforma pendente · Build não configurada" FontSize="12" Foreground="{StaticResource MutedBrush}"/>
+            </StackPanel>
+            <StackPanel Grid.Column="2" Orientation="Horizontal" VerticalAlignment="Center">
+                <Border Background="#121F31" BorderBrush="{StaticResource BorderBrushSoft}" BorderThickness="1" CornerRadius="14" Padding="11,6" Margin="0,0,10,0"
+                        ToolTip="Estado do runtime dentro do jogo: muda quando o plugin envia eventos reais de diálogo.">
+                    <StackPanel Orientation="Horizontal">
+                        <Ellipse x:Name="RuntimeDot" Width="8" Height="8" Fill="#E6B75A" VerticalAlignment="Center"/>
+                        <TextBlock x:Name="RuntimeText" Text="Runtime pendente" FontSize="11.5" Margin="7,0,0,0" VerticalAlignment="Center"/>
+                    </StackPanel>
+                </Border>
+                <Button Content="↻  Atualizar" Click="Refresh_Click" Padding="12,8" ToolTip="Recarregar perfil, plugins, pacote e testes"/>
+            </StackPanel>
+        </Grid>
+
+        <!-- Pipeline -->
+        <Border Grid.Row="1" Style="{StaticResource IntCard}" Padding="14,12" Margin="0,0,0,12">
+            <UniformGrid x:Name="StepsGrid" Rows="1"/>
+        </Border>
+
+        <!-- Tabs -->
+        <StackPanel Grid.Row="2" Orientation="Horizontal" Margin="0,0,0,12">
+            <RadioButton x:Name="TabOverview" Style="{StaticResource IntTab}" GroupName="IntTabs" IsChecked="True" Tag="overview" Checked="Tab_Checked" Content="⌂  Visão geral" ToolTip="Resumo, status e próximo passo da integração"/>
+            <RadioButton Style="{StaticResource IntTab}" GroupName="IntTabs" Tag="config" Checked="Tab_Checked" Content="⚙  Configuração" ToolTip="Executável, pasta, build, idioma e formato do áudio"/>
+            <RadioButton x:Name="TabPlugins" Style="{StaticResource IntTab}" GroupName="IntTabs" Tag="plugins" Checked="Tab_Checked" Content="✣  Plugins" ToolTip="Catálogo de adaptadores e vínculo com este jogo"/>
+            <RadioButton x:Name="TabPublication" Style="{StaticResource IntTab}" GroupName="IntTabs" Tag="publication" Checked="Tab_Checked" Content="⇧  Publicação" ToolTip="Gerar o pacote com os takes aprovados e ativá-lo no jogo"/>
+            <RadioButton x:Name="TabTests" Style="{StaticResource IntTab}" GroupName="IntTabs" Tag="tests" Checked="Tab_Checked" Content="▷  Testes" ToolTip="Checklists de prova real dentro do jogo"/>
+            <RadioButton Style="{StaticResource IntTab}" GroupName="IntTabs" Tag="events" Checked="Tab_Checked" Content="⌁  Eventos do jogo" ToolTip="Últimos eventos que o plugin enviou de dentro do jogo"/>
+        </StackPanel>
+
+        <!-- Pages -->
+        <Grid Grid.Row="3">
+            <!-- Overview -->
+            <ScrollViewer x:Name="PageOverview" VerticalScrollBarVisibility="Auto">
+                <StackPanel>
+                    <Border x:Name="NoPluginBanner" Background="#2A2114" BorderBrush="#7A5A22" BorderThickness="1" CornerRadius="10" Padding="14,11" Margin="0,0,0,12" Visibility="Collapsed">
+                        <Grid>
+                            <Grid.ColumnDefinitions><ColumnDefinition Width="Auto"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
+                            <TextBlock Text="!" FontSize="16" FontWeight="Bold" Foreground="#E6B75A" Margin="2,0,12,0" VerticalAlignment="Top"/>
+                            <StackPanel Grid.Column="1">
+                                <TextBlock Text="Ainda não existe um plugin para este jogo" FontWeight="SemiBold" FontSize="13"/>
+                                <TextBlock x:Name="NoPluginText" Style="{StaticResource IntHint}" Margin="0,3,0,0"
+                                           Text="A integração precisa de um adaptador que saiba tocar as falas dubladas dentro do jogo. Configure o perfil agora; o pacote poderá ser gerado quando o adaptador existir."/>
+                            </StackPanel>
+                        </Grid>
+                    </Border>
+                    <Grid>
+                        <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="12"/><ColumnDefinition Width="*"/><ColumnDefinition Width="12"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
+                        <!-- Summary -->
+                        <Border Style="{StaticResource IntCard}">
+                            <StackPanel>
+                                <StackPanel Orientation="Horizontal" Margin="0,0,0,14">
+                                    <Border Style="{StaticResource IntBadge}" Background="#173252"><TextBlock Style="{StaticResource IntBadgeText}" Text="▤" Foreground="#4EA1FF"/></Border>
+                                    <TextBlock Style="{StaticResource IntCardTitle}" Text="Resumo do jogo"/>
+                                </StackPanel>
+                                <TextBlock Style="{StaticResource IntLabel}" Text="Executável"/>
+                                <TextBlock x:Name="SummaryExecutable" Style="{StaticResource IntValue}" Text="Não configurado" Margin="0,0,0,10"/>
+                                <Grid Margin="0,0,0,12">
+                                    <Grid.ColumnDefinitions><ColumnDefinition/><ColumnDefinition/></Grid.ColumnDefinitions>
+                                    <StackPanel><TextBlock Style="{StaticResource IntLabel}" Text="Engine"/><TextBlock x:Name="SummaryEngine" Style="{StaticResource IntValue}" Text="—"/></StackPanel>
+                                    <StackPanel Grid.Column="1"><TextBlock Style="{StaticResource IntLabel}" Text="Plugin ativo"/><TextBlock x:Name="SummaryPlugin" Style="{StaticResource IntValue}" Text="Nenhum"/></StackPanel>
+                                </Grid>
+                                <Border Background="#0F1B2B" CornerRadius="8" Padding="12,10">
+                                    <StackPanel>
+                                        <DockPanel Margin="0,0,0,8" ToolTip="Falas com take aprovado cujo texto é único: o plugin as encontra sozinho pelo texto.">
+                                            <TextBlock Text="☷" Foreground="#4EA1FF" FontWeight="Bold" Width="20"/>
+                                            <TextBlock Text="Correspondência automática" Foreground="{StaticResource MutedBrush}" FontSize="11.5"/>
+                                            <TextBlock x:Name="SummaryMapping" Text="—" FontWeight="SemiBold" FontSize="12" HorizontalAlignment="Right"/>
+                                        </DockPanel>
+                                        <DockPanel ToolTip="Takes de voz aprovados na Dublagem (status pronto ou aprovado).">
+                                            <TextBlock Text="≋" Foreground="#9B7BFF" FontWeight="Bold" Width="20"/>
+                                            <TextBlock Text="Takes aprovados" Foreground="{StaticResource MutedBrush}" FontSize="11.5"/>
+                                            <TextBlock x:Name="SummaryTakes" Text="—" FontWeight="SemiBold" FontSize="12" HorizontalAlignment="Right"/>
+                                        </DockPanel>
+                                    </StackPanel>
+                                </Border>
+                            </StackPanel>
+                        </Border>
+                        <!-- Status -->
+                        <Border Grid.Column="2" Style="{StaticResource IntCard}">
+                            <StackPanel>
+                                <StackPanel Orientation="Horizontal" Margin="0,0,0,14">
+                                    <Border Style="{StaticResource IntBadge}" Background="#143A33"><TextBlock Style="{StaticResource IntBadgeText}" Text="⌁" Foreground="#2DD4BF"/></Border>
+                                    <TextBlock Style="{StaticResource IntCardTitle}" Text="Status da integração"/>
+                                </StackPanel>
+                                <StackPanel x:Name="StatusList"/>
+                            </StackPanel>
+                        </Border>
+                        <!-- Compatibility -->
+                        <Border Grid.Column="4" Style="{StaticResource IntCard}">
+                            <StackPanel>
+                                <StackPanel Orientation="Horizontal" Margin="0,0,0,14">
+                                    <Border Style="{StaticResource IntBadge}" Background="#2B2150"><TextBlock Style="{StaticResource IntBadgeText}" Text="▱" Foreground="#9B7BFF"/></Border>
+                                    <TextBlock Style="{StaticResource IntCardTitle}" Text="Compatibilidade"/>
+                                </StackPanel>
+                                <TextBlock Style="{StaticResource IntLabel}" Text="Tipo de gatilho"/>
+                                <TextBlock x:Name="CompatTrigger" Style="{StaticResource IntValue}" Text="—" Margin="0,0,0,10"/>
+                                <TextBlock Style="{StaticResource IntLabel}" Text="Áudio no jogo"/>
+                                <TextBlock x:Name="CompatAudio" Style="{StaticResource IntValue}" Text="OGG Vorbis · mono · 24 kHz" Margin="0,0,0,10"/>
+                                <TextBlock Style="{StaticResource IntLabel}" Text="Alternativa"/>
+                                <TextBlock Style="{StaticResource IntValue}" Text="Runtime visual (OCR) · planejado" Margin="0,0,0,10"/>
+                                <TextBlock x:Name="CompatNote" Style="{StaticResource IntHint}"/>
+                            </StackPanel>
+                        </Border>
+                    </Grid>
+                    <!-- Gate -->
+                    <Border Margin="0,12,0,0" CornerRadius="12" Padding="18,14" BorderThickness="1" BorderBrush="#3B2F6B">
+                        <Border.Background>
+                            <LinearGradientBrush StartPoint="0,0" EndPoint="1,0"><GradientStop Color="#1E1840" Offset="0"/><GradientStop Color="#10263A" Offset="1"/></LinearGradientBrush>
+                        </Border.Background>
+                        <Grid>
+                            <Grid.ColumnDefinitions><ColumnDefinition Width="Auto"/><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+                            <TextBlock Text="🎮" FontSize="24" VerticalAlignment="Center" Margin="0,0,14,0"/>
+                            <StackPanel Grid.Column="1" VerticalAlignment="Center">
+                                <TextBlock Text="PRÓXIMO PASSO" FontSize="10" FontWeight="Bold" Foreground="#B9A6FF"/>
+                                <TextBlock x:Name="NextStepTitle" Text="Configurar o jogo" FontSize="15" FontWeight="SemiBold" Margin="0,2,0,2"/>
+                                <TextBlock x:Name="NextStepText" Style="{StaticResource IntHint}" Text=""/>
+                            </StackPanel>
+                            <Button x:Name="NextStepButton" Grid.Column="2" Content="Abrir  ›" Style="{StaticResource PrimaryButton}" Padding="14,8" Click="NextStep_Click"/>
+                        </Grid>
+                    </Border>
+                </StackPanel>
+            </ScrollViewer>
+
+            <!-- Config -->
+            <ScrollViewer x:Name="PageConfig" VerticalScrollBarVisibility="Auto" Visibility="Collapsed">
+                <Border Style="{StaticResource IntCard}" MaxWidth="980" HorizontalAlignment="Left">
+                    <StackPanel>
+                        <DockPanel Margin="0,0,0,4">
+                            <Button x:Name="DetectButton" DockPanel.Dock="Right" Content="✨  Detectar automaticamente" Style="{StaticResource PrimaryButton}" Padding="14,8" VerticalAlignment="Center" Click="DetectProfile_Click"
+                                    ToolTip="Procura a pasta do jogo, o executável, a loja, o build e a engine. Só lê arquivos; não grava nada na pasta do jogo."/>
+                            <StackPanel Orientation="Horizontal">
+                                <Border Style="{StaticResource IntBadge}" Background="#173252"><TextBlock Style="{StaticResource IntBadgeText}" Text="⚙" Foreground="#4EA1FF"/></Border>
+                                <StackPanel><TextBlock Style="{StaticResource IntCardTitle}" Text="Configuração do perfil"/><TextBlock Style="{StaticResource IntHint}" Text="Build, executável, idioma e formato do áudio que vai para o jogo."/></StackPanel>
+                            </StackPanel>
+                        </DockPanel>
+                        <Border x:Name="DetectBanner" Visibility="Collapsed" Margin="0,10,0,0" Padding="12,9" CornerRadius="6" BorderThickness="1" BorderBrush="#6B5525" Background="#2A2414">
+                            <StackPanel>
+                                <TextBlock x:Name="DetectTitle" FontWeight="SemiBold" Foreground="#F0CD72" Text=""/>
+                                <TextBlock x:Name="DetectNotes" Foreground="#D9C79A" FontSize="12" TextWrapping="Wrap" Margin="0,3,0,0"/>
+                            </StackPanel>
+                        </Border>
+                        <Grid Margin="0,14,0,0">
+                            <Grid.ColumnDefinitions><ColumnDefinition/><ColumnDefinition Width="14"/><ColumnDefinition/></Grid.ColumnDefinitions>
+                            <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
+                            <StackPanel Margin="0,0,0,12"><TextBlock Style="{StaticResource IntLabel}" Text="Engine"/>
+                                <ComboBox x:Name="EngineInput" IsEditable="True" ToolTip="Tecnologia do jogo. Escolha uma sugestão ou digite outra.">
+                                    <ComboBoxItem Content="Unity IL2CPP"/><ComboBoxItem Content="Unity Mono"/><ComboBoxItem Content="Unreal Engine 5"/><ComboBoxItem Content="Unreal Engine 4"/><ComboBoxItem Content="Godot 4"/><ComboBoxItem Content="GameMaker"/><ComboBoxItem Content="Custom"/>
+                                </ComboBox></StackPanel>
+                            <StackPanel Grid.Column="2" Margin="0,0,0,12"><TextBlock Style="{StaticResource IntLabel}" Text="Build do jogo"/>
+                                <TextBox x:Name="BuildInput" Style="{StaticResource IntInput}" MaxLength="80" ToolTip="Versão ou build ID instalado. Atualize quando o jogo for atualizado."/></StackPanel>
+                            <StackPanel Grid.Row="1" Margin="0,0,0,12"><TextBlock Style="{StaticResource IntLabel}" Text="Plataforma"/>
+                                <ComboBox x:Name="PlatformInput" IsEditable="True" ToolTip="Sistema e loja desta instalação.">
+                                    <ComboBoxItem Content="Windows · Steam"/><ComboBoxItem Content="Windows · GOG"/><ComboBoxItem Content="Windows · Epic Games"/><ComboBoxItem Content="Windows · Microsoft Store"/><ComboBoxItem Content="Linux · Steam"/>
+                                </ComboBox></StackPanel>
+                            <StackPanel Grid.Row="1" Grid.Column="2" Margin="0,0,0,12"><TextBlock Style="{StaticResource IntLabel}" Text="Idioma do runtime"/>
+                                <ComboBox x:Name="LanguageInput" IsEditable="True" ToolTip="Idioma dos takes que o jogo vai procurar no pacote (ex.: pt-BR).">
+                                    <ComboBoxItem Content="pt-BR"/><ComboBoxItem Content="en-US"/><ComboBoxItem Content="es-ES"/><ComboBoxItem Content="fr-FR"/><ComboBoxItem Content="de-DE"/><ComboBoxItem Content="ja-JP"/>
+                                </ComboBox></StackPanel>
+                            <StackPanel Grid.Row="2" Grid.ColumnSpan="3" Margin="0,0,0,12"><TextBlock Style="{StaticResource IntLabel}" Text="Caminho do executável"/>
+                                <DockPanel><Button DockPanel.Dock="Right" Content="Localizar arquivo…" Click="PickExecutable_Click" Padding="10,6" Margin="8,0,0,0" ToolTip="Escolher o .exe do jogo"/>
+                                    <TextBox x:Name="ExecutableInput" Style="{StaticResource IntInput}" MaxLength="1000" ToolTip="Caminho local do .exe do jogo"/></DockPanel></StackPanel>
+                            <StackPanel Grid.Row="3" Grid.ColumnSpan="3" Margin="0,0,0,12"><TextBlock Style="{StaticResource IntLabel}" Text="Pasta do jogo"/>
+                                <DockPanel><Button DockPanel.Dock="Right" Content="Localizar pasta…" Click="PickFolder_Click" Padding="10,6" Margin="8,0,0,0" ToolTip="Escolher a pasta de instalação"/>
+                                    <TextBox x:Name="InstallRootInput" Style="{StaticResource IntInput}" MaxLength="1000" ToolTip="Pasta raiz da instalação do jogo. O DubSync só grava nela se houver um plugin instalado."/></DockPanel></StackPanel>
+                            <StackPanel Grid.Row="4" Margin="0,0,0,12"><TextBlock Style="{StaticResource IntLabel}" Text="Formato do pacote"/>
+                                <ComboBox x:Name="FormatInput" SelectedIndex="0" ToolTip="OGG para uso normal; WAV para um teste rápido. Os masters WAV aprovados não são alterados.">
+                                    <ComboBoxItem Content="OGG Vorbis" Tag="ogg"/><ComboBoxItem Content="WAV · teste rápido" Tag="wav"/>
+                                </ComboBox></StackPanel>
+                            <StackPanel Grid.Row="4" Grid.Column="2" Margin="0,0,0,12"><TextBlock Style="{StaticResource IntLabel}" Text="Taxa OGG (kbps)"/>
+                                <ComboBox x:Name="BitrateInput" IsEditable="True" Text="64" ToolTip="Entre 32 e 192 kbps">
+                                    <ComboBoxItem Content="48"/><ComboBoxItem Content="64"/><ComboBoxItem Content="96"/><ComboBoxItem Content="128"/><ComboBoxItem Content="160"/><ComboBoxItem Content="192"/>
+                                </ComboBox></StackPanel>
+                            <StackPanel Grid.Row="5" Grid.ColumnSpan="3" Margin="0,0,0,6">
+                                <DockPanel><TextBlock Style="{StaticResource IntLabel}" Text="Volume das falas do DubSync"/>
+                                    <TextBlock x:Name="VolumeLabel" Text="100% · 0 dB" FontWeight="SemiBold" FontSize="12" HorizontalAlignment="Right"/></DockPanel>
+                                <Slider x:Name="VolumeSlider" Minimum="-40" Maximum="30" SmallChange="1" LargeChange="3" TickFrequency="1" IsSnapToTickEnabled="True" Value="0" ValueChanged="Volume_ValueChanged"
+                                        ToolTip="Ganho só das falas tocadas pelo DubSync. 0 dB mantém o nível original; o mínimo silencia. Não precisa gerar os áudios de novo."/>
+                                <TextBlock Style="{StaticResource IntHint}" Text="0 dB mantém o nível original. Arraste para a esquerda até o fim para silenciar. Acima de +10 dB pode distorcer."/>
+                            </StackPanel>
+                        </Grid>
+                        <DockPanel Margin="0,12,0,0">
+                            <Button DockPanel.Dock="Right" Content="Salvar configuração" Style="{StaticResource PrimaryButton}" Padding="14,8" Click="SaveProfile_Click"/>
+                            <TextBlock x:Name="ProfileMessage" Style="{StaticResource IntHint}" VerticalAlignment="Center" Text="A conversão cria cópias para o jogo; os masters WAV aprovados não mudam."/>
+                        </DockPanel>
+                    </StackPanel>
+                </Border>
+            </ScrollViewer>
+
+            <!-- Plugins -->
+            <Grid x:Name="PagePlugins" Visibility="Collapsed">
+                <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="*"/></Grid.RowDefinitions>
+                <DockPanel Margin="0,0,0,10">
+                    <CheckBox x:Name="ShowAllPlugins" DockPanel.Dock="Right" Content="Mostrar todos" Click="ShowAllPlugins_Click" VerticalAlignment="Center" ToolTip="Incluir plugins de outros jogos ou engines"/>
+                    <TextBlock Style="{StaticResource IntHint}" VerticalAlignment="Center" Text="Adaptadores que levam as falas dubladas para dentro do jogo. O plugin ativo fica salvo no perfil deste jogo. Nada é instalado ou executado automaticamente."/>
+                </DockPanel>
+                <ScrollViewer Grid.Row="1" VerticalScrollBarVisibility="Auto"><StackPanel x:Name="PluginList"/></ScrollViewer>
+            </Grid>
+
+            <!-- Publication -->
+            <ScrollViewer x:Name="PagePublication" VerticalScrollBarVisibility="Auto" Visibility="Collapsed">
+                <Border Style="{StaticResource IntCard}" MaxWidth="980" HorizontalAlignment="Left">
+                    <StackPanel>
+                        <StackPanel Orientation="Horizontal" Margin="0,0,0,14">
+                            <Border Style="{StaticResource IntBadge}" Background="#173252"><TextBlock Style="{StaticResource IntBadgeText}" Text="⇧" Foreground="#4EA1FF"/></Border>
+                            <StackPanel><TextBlock Style="{StaticResource IntCardTitle}" Text="Sincronização com o jogo"/>
+                                <TextBlock Style="{StaticResource IntHint}" Text="Gera o pacote com os takes aprovados e, se o plugin estiver instalado na pasta do jogo, ativa o pacote lá."/></StackPanel>
+                        </StackPanel>
+                        <UniformGrid Columns="3" Margin="0,0,0,14">
+                            <Border Background="#0F1B2B" CornerRadius="8" Padding="12,10" Margin="0,0,8,0"><StackPanel><TextBlock Style="{StaticResource IntLabel}" Text="Formato"/><TextBlock x:Name="PubFormat" Style="{StaticResource IntValue}" Text="OGG Vorbis"/></StackPanel></Border>
+                            <Border Background="#0F1B2B" CornerRadius="8" Padding="12,10" Margin="4,0,4,0" ToolTip="Falas com take aprovado que entram no pacote."><StackPanel><TextBlock Style="{StaticResource IntLabel}" Text="Falas que entram no pacote"/><TextBlock x:Name="PubEligible" Style="{StaticResource IntValue}" Text="0"/></StackPanel></Border>
+                            <Border Background="#0F1B2B" CornerRadius="8" Padding="12,10" Margin="8,0,0,0"><StackPanel><TextBlock Style="{StaticResource IntLabel}" Text="Adaptador"/><TextBlock x:Name="PubAdapter" Style="{StaticResource IntValue}" Text="Pendente"/></StackPanel></Border>
+                        </UniformGrid>
+                        <DockPanel Margin="0,0,0,12">
+                            <TextBlock Style="{StaticResource IntLabel}" Text="Versão do pacote" VerticalAlignment="Center" Margin="0,0,10,0"/>
+                            <TextBox x:Name="PackageVersion" Style="{StaticResource IntInput}" Text="0.1.0" Width="160" MaxLength="48" HorizontalAlignment="Left" ToolTip="Ex.: 0.1.0"/>
+                        </DockPanel>
+                        <DockPanel>
+                            <Button x:Name="BuildPackageButton" DockPanel.Dock="Right" Content="Sincronizar agora" Style="{StaticResource PrimaryButton}" Padding="14,8" Click="BuildPackage_Click"/>
+                            <TextBlock x:Name="PackageMessage" Style="{StaticResource IntHint}" VerticalAlignment="Center"/>
+                        </DockPanel>
+                        <Border x:Name="PackageBox" Background="#0F1B2B" CornerRadius="8" Padding="12,10" Margin="0,14,0,0" Visibility="Collapsed">
+                            <DockPanel>
+                                <Button x:Name="DownloadButton" DockPanel.Dock="Right" Content="Salvar ZIP…" Click="Download_Click" Padding="10,6" VerticalAlignment="Center"/>
+                                <StackPanel><TextBlock x:Name="PackageTitle" FontWeight="SemiBold"/><TextBlock x:Name="PackageDetail" Style="{StaticResource IntHint}" Margin="0,3,0,0"/></StackPanel>
+                            </DockPanel>
+                        </Border>
+                    </StackPanel>
+                </Border>
+            </ScrollViewer>
+
+            <!-- Tests -->
+            <ScrollViewer x:Name="PageTests" VerticalScrollBarVisibility="Auto" Visibility="Collapsed">
+                <StackPanel>
+                    <Border Style="{StaticResource IntCard}" Margin="0,0,0,12">
+                        <StackPanel>
+                            <DockPanel Margin="0,0,0,12">
+                                <Button x:Name="StartTestButton" DockPanel.Dock="Right" Content="▷ Abrir checklist" Style="{StaticResource PrimaryButton}" Padding="12,7" Click="StartTest_Click"
+                                        ToolTip="Abre um checklist com as falas do último pacote. Os resultados vêm dos eventos reais do jogo."/>
+                                <StackPanel Orientation="Horizontal">
+                                    <Border Style="{StaticResource IntBadge}" Background="#173252"><TextBlock Style="{StaticResource IntBadgeText}" Text="▷" Foreground="#4EA1FF"/></Border>
+                                    <StackPanel><TextBlock Style="{StaticResource IntCardTitle}" Text="Testes de integração"/><TextBlock Style="{StaticResource IntHint}" Text="O teste rápido valida uma fala real; o aceite exige pelo menos dez falas tocadas certas no jogo."/></StackPanel>
+                                </StackPanel>
+                            </DockPanel>
+                            <StackPanel x:Name="TestPrereqList"/>
+                        </StackPanel>
+                    </Border>
+                    <StackPanel x:Name="TestRunList"/>
+                </StackPanel>
+            </ScrollViewer>
+
+            <!-- Events -->
+            <Border x:Name="PageEvents" Style="{StaticResource IntCard}" Padding="7" Visibility="Collapsed">
+                <DataGrid x:Name="EventsGrid" AutoGenerateColumns="False" IsReadOnly="True" HeadersVisibility="Column" RowHeaderWidth="0" GridLinesVisibility="Horizontal"
+                          HorizontalGridLinesBrush="#23354B" Background="#0C1523" Foreground="{StaticResource TextBrush}" BorderThickness="0" RowHeight="32" RowBackground="Transparent">
+                    <DataGrid.ColumnHeaderStyle>
+                        <Style TargetType="DataGridColumnHeader"><Setter Property="Background" Value="#19283C"/><Setter Property="Foreground" Value="#B9CBE0"/><Setter Property="Padding" Value="9,8"/><Setter Property="FontWeight" Value="SemiBold"/><Setter Property="BorderBrush" Value="#263A52"/><Setter Property="BorderThickness" Value="0,0,1,1"/></Style>
+                    </DataGrid.ColumnHeaderStyle>
+                    <DataGrid.Columns>
+                        <DataGridTextColumn Header="Quando" Binding="{Binding When}" Width="130"/>
+                        <DataGridTextColumn Header="Evento" Binding="{Binding Type}" Width="120"/>
+                        <DataGridTextColumn Header="Gatilho" Binding="{Binding Trigger}" Width="190"/>
+                        <DataGridTemplateColumn Header="Resultado" Width="*">
+                            <DataGridTemplateColumn.CellTemplate><DataTemplate><TextBlock Text="{Binding Result}" Foreground="{Binding ResultColor}" VerticalAlignment="Center" TextTrimming="CharacterEllipsis" ToolTip="{Binding Result}"/></DataTemplate></DataGridTemplateColumn.CellTemplate>
+                        </DataGridTemplateColumn>
+                    </DataGrid.Columns>
+                </DataGrid>
+            </Border>
+        </Grid>
+
+        <TextBlock x:Name="StatusMessage" Grid.Row="4" Style="{StaticResource IntHint}" Margin="2,10,0,0"/>
+    </Grid>
+</UserControl>

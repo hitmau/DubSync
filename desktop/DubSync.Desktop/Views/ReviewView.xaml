@@ -22,7 +22,7 @@
         </Style>
     </UserControl.Resources>
     <Grid Margin="22,18,22,20">
-        <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/><RowDefinition Height="*"/></Grid.RowDefinitions>
+        <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/><RowDefinition Height="*"/></Grid.RowDefinitions>
         <Grid Margin="0,0,0,15">
             <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
             <StackPanel>
@@ -51,9 +51,26 @@
             <TextBlock x:Name="CountText" Grid.Column="3" Text="0 falas" FontSize="11" Foreground="{StaticResource MutedBrush}" VerticalAlignment="Center" Margin="8,0,0,0" />
         </Grid>
 
-        <Grid Grid.Row="2">
+        <Border Grid.Row="2" Background="{StaticResource SurfaceBrush}" BorderBrush="{StaticResource BorderBrushSoft}" BorderThickness="1" CornerRadius="10" Padding="10,7" Margin="0,0,0,10">
+            <Grid>
+                <Grid.ColumnDefinitions><ColumnDefinition Width="Auto"/><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/><ColumnDefinition Width="Auto"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+                <CheckBox x:Name="CheckAllBox" VerticalAlignment="Center" Click="CheckAll_Click" Content="Marcar todas da lista"
+                          ToolTip="Marca ou desmarca todas as falas que aparecem na lista agora (respeita os filtros e a busca). Dica: segure Shift ao clicar numa caixa para marcar um intervalo." />
+                <TextBlock x:Name="CheckedCountText" Grid.Column="1" Text="Nenhuma fala marcada" FontSize="11" Foreground="{StaticResource MutedBrush}" VerticalAlignment="Center" Margin="14,0,8,0" />
+                <Button x:Name="AcceptCheckedButton" Grid.Column="2" Content="✓ Marcar como revisadas" Click="AcceptChecked_Click" Padding="10,6" Margin="0,0,6,0" IsEnabled="False"
+                        Style="{StaticResource PrimaryButton}" ToolTip="Salva todas as falas marcadas como revisadas (Confirmadas), mantendo o texto de cada uma." />
+                <Button x:Name="ReopenCheckedButton" Grid.Column="3" Content="↺ Voltar para pendente" Click="ReopenChecked_Click" Padding="10,6" Margin="0,0,14,0" IsEnabled="False"
+                        ToolTip="Remove a revisão das falas marcadas e deixa todas como Pendente. Correções de texto já feitas são mantidas." />
+                <Button x:Name="AcceptAllButton" Grid.Column="4" Content="✓✓ Revisar tudo…" Click="AcceptAll_Click" Padding="10,6"
+                        ToolTip="Marca como revisadas todas as falas pendentes da lista atual, de uma vez. Pede confirmação antes." />
+            </Grid>
+        </Border>
+
+        <Grid Grid.Row="3">
             <Grid.ColumnDefinitions><ColumnDefinition Width="1.25*"/><ColumnDefinition Width="14"/><ColumnDefinition Width="0.95*"/></Grid.ColumnDefinitions>
             <Border Grid.Column="0" Background="{StaticResource SurfaceBrush}" BorderBrush="{StaticResource BorderBrushSoft}" BorderThickness="1" CornerRadius="12" Padding="7">
+              <Grid>
+                <Grid.RowDefinitions><RowDefinition Height="*"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
                 <DataGrid x:Name="EventsGrid" AutoGenerateColumns="False" CanUserResizeColumns="True" CanUserReorderColumns="True" CanUserSortColumns="True"
                           IsReadOnly="True" SelectionMode="Single" SelectionUnit="FullRow" HeadersVisibility="Column" RowHeaderWidth="0"
                           GridLinesVisibility="Horizontal" HorizontalGridLinesBrush="#23354B" VerticalGridLinesBrush="Transparent"
@@ -63,14 +80,58 @@
                           ColumnHeaderStyle="{StaticResource ReviewColumnHeaderStyle}" RowStyle="{StaticResource ReviewRowStyle}" CellStyle="{StaticResource ReviewCellStyle}"
                           SelectionChanged="Event_SelectionChanged">
                     <DataGrid.Columns>
+                        <DataGridTemplateColumn Width="34" CanUserResize="False" CanUserSort="False">
+                            <DataGridTemplateColumn.CellTemplate>
+                                <DataTemplate>
+                                    <CheckBox IsChecked="{Binding IsChecked, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}" Click="RowCheck_Click"
+                                              HorizontalAlignment="Center" VerticalAlignment="Center" Focusable="False" ToolTip="Marcar esta fala para ação em lote (Shift marca um intervalo)" />
+                                </DataTemplate>
+                            </DataGridTemplateColumn.CellTemplate>
+                        </DataGridTemplateColumn>
                         <DataGridTextColumn Header="Ocorrência" Binding="{Binding OccurrenceLabel}" Width="92" />
                         <DataGridTextColumn Header="Início" Binding="{Binding TimeLabel}" Width="70" />
                         <DataGridTextColumn Header="Personagem" Binding="{Binding CharacterLabel}" Width="120" />
                         <DataGridTextColumn Header="Fala" Binding="{Binding TextForList}" Width="*" MinWidth="180" />
                         <DataGridTextColumn Header="Conf." Binding="{Binding ConfidenceLabel}" Width="62" />
-                        <DataGridTextColumn Header="Status" Binding="{Binding StatusLabel}" Width="94" />
+                        <DataGridTemplateColumn Header="Status" Width="112" SortMemberPath="StatusLabel">
+                            <DataGridTemplateColumn.CellTemplate>
+                                <DataTemplate>
+                                    <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                        <TextBlock Text="{Binding ReviewStatusIcon}" Foreground="{Binding ReviewStatusColor}" FontWeight="Bold" Width="14" TextAlignment="Center" />
+                                        <TextBlock Text="{Binding StatusLabel}" Foreground="{Binding ReviewStatusColor}" Margin="4,0,0,0" />
+                                    </StackPanel>
+                                </DataTemplate>
+                            </DataGridTemplateColumn.CellTemplate>
+                        </DataGridTemplateColumn>
                     </DataGrid.Columns>
                 </DataGrid>
+                <WrapPanel Grid.Row="1" Margin="6,7,4,1" ToolTip="Legenda dos status. Passe o mouse em cada um para ver o que significa.">
+                    <StackPanel Orientation="Horizontal" Margin="0,0,14,0" ToolTip="Ainda não revisada por você." Background="Transparent">
+                        <TextBlock Text="○" Foreground="#E6B75A" FontWeight="Bold" FontSize="11" />
+                        <TextBlock Text="Pendente" Foreground="{StaticResource MutedBrush}" FontSize="10.5" Margin="4,0,0,0" VerticalAlignment="Center" />
+                    </StackPanel>
+                    <StackPanel Orientation="Horizontal" Margin="0,0,14,0" ToolTip="Pendente, e o texto foi lido com pouca certeza (OCR abaixo de 68%). Revise com atenção." Background="Transparent">
+                        <TextBlock Text="!" Foreground="#F16B72" FontWeight="Bold" FontSize="11" />
+                        <TextBlock Text="Baixa confiança" Foreground="{StaticResource MutedBrush}" FontSize="10.5" Margin="4,0,0,0" VerticalAlignment="Center" />
+                    </StackPanel>
+                    <StackPanel Orientation="Horizontal" Margin="0,0,14,0" ToolTip="Você revisou e o texto está certo como foi capturado. Conta como revisada." Background="Transparent">
+                        <TextBlock Text="✓" Foreground="#24C78A" FontWeight="Bold" FontSize="11" />
+                        <TextBlock Text="Confirmado" Foreground="{StaticResource MutedBrush}" FontSize="10.5" Margin="4,0,0,0" VerticalAlignment="Center" />
+                    </StackPanel>
+                    <StackPanel Orientation="Horizontal" Margin="0,0,14,0" ToolTip="Você revisou e corrigiu o texto, o personagem ou o tempo. Conta como revisada." Background="Transparent">
+                        <TextBlock Text="✎" Foreground="#4EA1FF" FontWeight="Bold" FontSize="11" />
+                        <TextBlock Text="Corrigido" Foreground="{StaticResource MutedBrush}" FontSize="10.5" Margin="4,0,0,0" VerticalAlignment="Center" />
+                    </StackPanel>
+                    <StackPanel Orientation="Horizontal" Margin="0,0,14,0" ToolTip="Não é uma fala do jogo (lixo do OCR, repetida). Sai da dublagem, mas conta como resolvida." Background="Transparent">
+                        <TextBlock Text="✕" Foreground="#8794A5" FontWeight="Bold" FontSize="11" />
+                        <TextBlock Text="Descartado" Foreground="{StaticResource MutedBrush}" FontSize="10.5" Margin="4,0,0,0" VerticalAlignment="Center" />
+                    </StackPanel>
+                    <StackPanel Orientation="Horizontal" Margin="0,0,14,0" ToolTip="Foi juntada a outra fala, que passa a representá-la." Background="Transparent">
+                        <TextBlock Text="⇄" Foreground="#B28CFF" FontWeight="Bold" FontSize="11" />
+                        <TextBlock Text="Unido" Foreground="{StaticResource MutedBrush}" FontSize="10.5" Margin="4,0,0,0" VerticalAlignment="Center" />
+                    </StackPanel>
+                </WrapPanel>
+              </Grid>
             </Border>
 
             <Border Grid.Column="2" Background="{StaticResource SurfaceBrush}" BorderBrush="{StaticResource BorderBrushSoft}" BorderThickness="1" CornerRadius="12" Padding="16">
@@ -113,11 +174,13 @@
                         </StackPanel>
                     </Grid>
                     <Grid Grid.Row="4" Margin="0,13,0,0">
-                        <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/><ColumnDefinition Width="Auto"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+                        <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/><ColumnDefinition Width="Auto"/><ColumnDefinition Width="Auto"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
                         <TextBlock x:Name="ActionMessage" Text="As alterações são gravadas no banco atual do projeto." FontSize="9" Foreground="{StaticResource MutedBrush}" TextWrapping="Wrap" VerticalAlignment="Center" Margin="0,0,10,0" />
                         <Button Grid.Column="1" Content="Salvar correção" Click="SaveCorrection_Click" Padding="10,7" Margin="0,0,6,0" />
                         <Button Grid.Column="2" Content="✓ Confirmar" Style="{StaticResource PrimaryButton}" Click="Accept_Click" Padding="10,7" Margin="0,0,6,0" />
-                        <Button Grid.Column="3" Content="Descartar" Click="Discard_Click" Padding="10,7" Background="#812C39" BorderBrush="#B84350" />
+                        <Button Grid.Column="3" Content="Descartar" Click="Discard_Click" Padding="10,7" Margin="0,0,6,0" Background="#812C39" BorderBrush="#B84350" />
+                        <Button x:Name="ReopenButton" Grid.Column="4" Content="↺ Pendente" Click="Reopen_Click" Padding="10,7" IsEnabled="False"
+                                ToolTip="Remove a revisão desta fala e deixa como Pendente. A correção de texto é mantida." />
                     </Grid>
                 </Grid>
             </Border>

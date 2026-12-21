@@ -1,0 +1,67 @@
+<Window x:Class="DubSync.Desktop.Views.RuntimeCompactMonitorWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="DubSync · Monitor compacto"
+        WindowStyle="None" ResizeMode="NoResize" AllowsTransparency="True"
+        Background="Transparent" Topmost="True" ShowInTaskbar="False"
+        SizeToContent="WidthAndHeight">
+    <Border x:Name="Chrome" Width="330" Background="#F2162637" BorderBrush="#FF41617E"
+            BorderThickness="1" CornerRadius="9" Padding="10">
+        <StackPanel>
+            <Grid x:Name="Header" Margin="0,0,0,7" MouseLeftButtonDown="Header_MouseLeftButtonDown">
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="*" />
+                    <ColumnDefinition Width="Auto" />
+                </Grid.ColumnDefinitions>
+                <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                    <Ellipse x:Name="ActivityDot" Width="8" Height="8" Fill="#FF59728D" VerticalAlignment="Center" Margin="1,0,7,0" />
+                    <TextBlock Text="MONITOR DA CAPTURA" FontSize="10" FontWeight="Bold" Foreground="#FF9BB2CA" VerticalAlignment="Center" />
+                </StackPanel>
+                <StackPanel Grid.Column="1" Orientation="Horizontal">
+                    <Button x:Name="SettingsButton" Content="⚙" Width="27" Height="24" Padding="0" Margin="1"
+                            Click="SettingsButton_Click" ToolTip="Configurar transparência do monitor" />
+                    <Button x:Name="HideButton" Content="×" Width="27" Height="24" Padding="0" Margin="1"
+                            Click="HideButton_Click" ToolTip="Esconder o monitor compacto" />
+                </StackPanel>
+            </Grid>
+            <TextBlock x:Name="StateText" Text="Aguardando iniciar a captura" FontSize="13" FontWeight="SemiBold"
+                       Foreground="#FFE5EDF7" TextWrapping="Wrap" />
+            <TextBlock x:Name="StageText" Text="A atividade aparecerá aqui" FontSize="9" Foreground="#FF9BB2CA"
+                       TextWrapping="Wrap" Margin="0,3,0,0" />
+            <ProgressBar x:Name="ActivityProgress" Minimum="0" Maximum="100" Height="4" Background="#263A52"
+                         Foreground="#FF45C7B1" BorderThickness="0" Margin="0,8,0,8" />
+            <UniformGrid Columns="3" Rows="2">
+                <Border Background="#A40C1523" CornerRadius="5" Padding="6" Margin="0,0,4,4">
+                    <StackPanel><TextBlock Text="QUADROS" FontSize="8" Foreground="#FF9BB2CA"/><TextBlock x:Name="FramesText" Text="0" FontSize="11" FontWeight="SemiBold" Foreground="#FFE5EDF7"/></StackPanel>
+                </Border>
+                <Border Background="#A40C1523" CornerRadius="5" Padding="6" Margin="0,0,4,4">
+                    <StackPanel><TextBlock Text="OCR" FontSize="8" Foreground="#FF9BB2CA"/><TextBlock x:Name="OcrText" Text="0" FontSize="11" FontWeight="SemiBold" Foreground="#FFE5EDF7"/></StackPanel>
+                </Border>
+                <Border Background="#A40C1523" CornerRadius="5" Padding="6" Margin="0,0,0,4">
+                    <StackPanel><TextBlock Text="FALAS" FontSize="8" Foreground="#FF9BB2CA"/><TextBlock x:Name="EventsText" Text="0" FontSize="11" FontWeight="SemiBold" Foreground="#FFE5EDF7"/></StackPanel>
+                </Border>
+                <Border Background="#A40C1523" CornerRadius="5" Padding="6" Margin="0,0,4,0">
+                    <StackPanel><TextBlock Text="CAPTURA" FontSize="8" Foreground="#FF9BB2CA"/><TextBlock x:Name="CaptureFpsText" Text="— FPS" FontSize="10" FontWeight="SemiBold" Foreground="#FFE5EDF7"/></StackPanel>
+                </Border>
+                <Border Background="#A40C1523" CornerRadius="5" Padding="6" Margin="0,0,4,0">
+                    <StackPanel><TextBlock Text="ANÁLISE" FontSize="8" Foreground="#FF9BB2CA"/><TextBlock x:Name="AnalysisFpsText" Text="— FPS" FontSize="10" FontWeight="SemiBold" Foreground="#FFE5EDF7"/></StackPanel>
+                </Border>
+                <Border Background="#A40C1523" CornerRadius="5" Padding="6">
+                    <StackPanel><TextBlock Text="MEMÓRIA" FontSize="8" Foreground="#FF9BB2CA"/><TextBlock x:Name="MemoryText" Text="— MB" FontSize="10" FontWeight="SemiBold" Foreground="#FFE5EDF7"/></StackPanel>
+                </Border>
+            </UniformGrid>
+            <Border x:Name="SettingsPanel" Background="#E8101B2A" BorderBrush="#FF41617E" BorderThickness="1"
+                    CornerRadius="6" Padding="8" Margin="0,7,0,0" Visibility="Collapsed">
+                <StackPanel>
+                    <Grid>
+                        <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+                        <TextBlock Text="Transparência do monitor" FontSize="9" Foreground="#FFCFDDED" VerticalAlignment="Center" />
+                        <TextBlock x:Name="OpacityText" Grid.Column="1" Text="92%" FontSize="9" Foreground="#FF7EDBCB" />
+                    </Grid>
+                    <Slider x:Name="OpacitySlider" Minimum="35" Maximum="100" Value="92" TickFrequency="5"
+                            IsSnapToTickEnabled="False" Margin="0,4,0,0" ToolTip="Ajuste a transparência deste card" />
+                </StackPanel>
+            </Border>
+        </StackPanel>
+    </Border>
+</Window>

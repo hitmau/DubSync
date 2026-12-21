@@ -8,10 +8,10 @@
         WindowStartupLocation="CenterScreen" Background="{StaticResource CanvasBrush}"
         Icon="Assets/dubsync-icon.png" Loaded="Window_Loaded" Closing="Window_Closing">
     <Grid x:Name="RootGrid" Background="{StaticResource CanvasBrush}">
-        <Grid.RowDefinitions><RowDefinition Height="64"/><RowDefinition Height="*"/></Grid.RowDefinitions>
+        <Grid.RowDefinitions><RowDefinition x:Name="HeaderRow" Height="Auto"/><RowDefinition Height="*"/></Grid.RowDefinitions>
 
-        <Border Grid.Row="0" Background="#0C1523" BorderBrush="#1D2C40" BorderThickness="0,0,0,1" Padding="17,0">
-            <DockPanel LastChildFill="True">
+        <Border x:Name="HeaderBar" Grid.Row="0" MinHeight="64" Background="#0C1523" BorderBrush="#1D2C40" BorderThickness="0,0,0,1" Padding="17,0">
+            <DockPanel LastChildFill="False">
                 <StackPanel Orientation="Horizontal" VerticalAlignment="Center" DockPanel.Dock="Left">
                     <Border Width="36" Height="36" CornerRadius="10" Background="#1E68B2" BorderBrush="#4B9DF1" BorderThickness="1">
                         <TextBlock Text="D" FontSize="22" FontWeight="Bold" HorizontalAlignment="Center" VerticalAlignment="Center" />
@@ -22,13 +22,51 @@
                     </StackPanel>
                     <Border Width="1" Height="28" Background="#26384E" Margin="0,0,12,0" />
                     <Button x:Name="ProjectsNav" Tag="projects" Content="Projetos" Style="{StaticResource NavButton}" Click="Navigate_Click" />
-                    <Button x:Name="CaptureNav" Tag="capture" Content="Captura" Style="{StaticResource NavButton}" Click="Navigate_Click" />
+                    <Button x:Name="CaptureNav" Tag="capture" Content="Captura  ▾" Style="{StaticResource NavButton}" Click="CaptureNav_Click">
+                        <Button.ContextMenu>
+                            <ContextMenu>
+                                <MenuItem Header="Captura por vídeo" Tag="video" ToolTip="Analisar um arquivo local ou vídeo do YouTube." Click="CaptureModeMenu_Click" />
+                                <MenuItem Header="Captura Real" Tag="real" ToolTip="Capturar as legendas enquanto o jogo está em execução." Click="CaptureModeMenu_Click" />
+                            </ContextMenu>
+                        </Button.ContextMenu>
+                    </Button>
                     <Button x:Name="ReviewNav" Tag="review" Content="Revisão" Style="{StaticResource NavButton}" Click="Navigate_Click" />
                     <Button x:Name="DubbingNav" Tag="dubbing" Content="Dublagem" Style="{StaticResource NavButton}" Click="Navigate_Click" />
                     <Button x:Name="IntegrationNav" Tag="integration" Content="Integração" Style="{StaticResource NavButton}" Click="Navigate_Click" />
                     <Button x:Name="GameplayNav" Tag="gameplay" Content="Hora da Jogatina" Style="{StaticResource NavButton}" Click="Navigate_Click" />
                     <Button x:Name="SettingsNav" Tag="settings" Content="Configurações" Style="{StaticResource NavButton}" Click="Navigate_Click" />
                 </StackPanel>
+
+                <Button DockPanel.Dock="Right" Content="{Binding OmniVoiceControlLabel}" Click="OmniVoiceControl_Click"
+                        IsEnabled="{Binding OmniVoiceControlEnabled}" Margin="0,0,8,0" Padding="9,5" VerticalAlignment="Center"
+                        ToolTip="Parar o OmniVoice e preservar a fila; retome quando quiser." />
+                <Border x:Name="OmniVoiceHeaderCard" DockPanel.Dock="Right" Width="196" Height="48"
+                        Margin="0,0,12,0" Padding="9,5" CornerRadius="8"
+                        Background="{Binding OmniVoiceHeaderCardBrush}"
+                        BorderBrush="{Binding OmniVoiceHeaderAccentBrush}" BorderThickness="1"
+                        ToolTip="{Binding OmniVoiceHeaderTooltip}">
+                    <Grid ClipToBounds="True">
+                    <Rectangle IsHitTestVisible="False" Opacity="0" Width="100" HorizontalAlignment="Left">
+                        <Rectangle.Fill><LinearGradientBrush StartPoint="0,0" EndPoint="1,0"><GradientStop Color="#008C4DFF" Offset="0"/><GradientStop Color="#AA9B59FF" Offset="0.45"/><GradientStop Color="#AA42E8BA" Offset="0.7"/><GradientStop Color="#0042E8BA" Offset="1"/></LinearGradientBrush></Rectangle.Fill>
+                        <Rectangle.RenderTransform><TranslateTransform x:Name="OmniVoiceSweep" X="-120"/></Rectangle.RenderTransform>
+                        <Rectangle.Style><Style TargetType="Rectangle"><Style.Triggers><DataTrigger Binding="{Binding OmniVoiceIsProcessing}" Value="True"><DataTrigger.EnterActions><BeginStoryboard x:Name="ProcessingAnimation"><Storyboard RepeatBehavior="Forever"><DoubleAnimation Storyboard.TargetProperty="Opacity" To="0.75" Duration="0:0:0.2"/><DoubleAnimation Storyboard.TargetProperty="(UIElement.RenderTransform).(TranslateTransform.X)" From="-120" To="210" Duration="0:0:1.8"/></Storyboard></BeginStoryboard></DataTrigger.EnterActions><DataTrigger.ExitActions><StopStoryboard BeginStoryboardName="ProcessingAnimation"/></DataTrigger.ExitActions></DataTrigger></Style.Triggers></Style></Rectangle.Style>
+                    </Rectangle>
+                    <StackPanel VerticalAlignment="Center">
+                        <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                            <Ellipse Width="7" Height="7" Fill="{Binding OmniVoiceHeaderAccentBrush}"
+                                     VerticalAlignment="Center" Margin="0,0,6,0" />
+                            <TextBlock Text="{Binding OmniVoiceHeaderStatus}" FontSize="10" FontWeight="Bold"
+                                       TextTrimming="CharacterEllipsis" />
+                        </StackPanel>
+                        <TextBlock Text="{Binding OmniVoiceHeaderProcessing}" FontSize="9"
+                                   Foreground="{StaticResource MutedBrush}" Margin="13,1,0,0"
+                                   TextTrimming="CharacterEllipsis" />
+                        <TextBlock Text="{Binding OmniVoiceHeaderQueue}" FontSize="9"
+                                   Foreground="{StaticResource MutedBrush}" Margin="13,0,0,0"
+                                   TextTrimming="CharacterEllipsis" />
+                    </StackPanel>
+                    </Grid>
+                </Border>
 
                 <StackPanel Orientation="Horizontal" VerticalAlignment="Center" DockPanel.Dock="Right">
                     <StackPanel Orientation="Horizontal" VerticalAlignment="Center" Margin="0,0,15,0">
@@ -50,6 +88,11 @@
                                               ToolTip="Abra o jogo em uma tela e mova o DubSync para a outra; o overlay da Captura Real permanece sobre o jogo." />
                                 </MenuItem>
                                 <Separator />
+                                <MenuItem Header="Workspaces salvos">
+                                    <MenuItem Header="Nenhum workspace salvo" IsEnabled="False" />
+                                </MenuItem>
+                                <MenuItem Header="Salvar workspace atual..." Click="SaveWorkspace_Click" />
+                                <Separator />
                                 <MenuItem Header="Salvar Meu Layout" Click="SaveMyLayout_Click" />
                                 <MenuItem Header="Restaurar Meu Layout" Click="RestoreMyLayout_Click" />
                                 <MenuItem Header="Restaurar layout padrão" Click="ResetLayout_Click" />
@@ -57,9 +100,46 @@
                                 <MenuItem Header="Mostrar Navegador de projetos" Click="ShowExplorer_Click" />
                                 <MenuItem Header="Mostrar Propriedades do projeto" Click="ShowProperties_Click" />
                                 <MenuItem Header="Mostrar Conexão e atividade" Click="ShowDiagnostics_Click" />
+                                <MenuItem Header="Mostrar Monitor da Captura" Click="ShowCaptureMonitor_Click" />
+                                <MenuItem Header="Mostrar Eventos da Captura Real" Click="ShowCaptureEvents_Click" />
                             </ContextMenu>
                         </Button.ContextMenu>
                     </Button>
+                    <StackPanel x:Name="CaptureActionsPanel" Orientation="Horizontal" VerticalAlignment="Center" Visibility="Collapsed">
+                        <Border Width="1" Height="28" Background="#26384E" Margin="12,0" />
+                        <Button Content="Abrir captura clássica" Padding="9,6" Margin="0,0,11,0" Click="LegacyCaptureNav_Click"
+                                ToolTip="Abre o workspace web legado para recursos ainda em migração." />
+                        <StackPanel Orientation="Horizontal" VerticalAlignment="Center" Margin="0,0,12,0">
+                            <Ellipse Width="8" Height="8" Fill="{StaticResource TealBrush}" VerticalAlignment="Center" Margin="0,0,7,0" />
+                            <TextBlock Text="Sessões preservadas" FontSize="10" Foreground="{StaticResource MutedBrush}" VerticalAlignment="Center" />
+                        </StackPanel>
+                        <Button x:Name="CapturePanelsButton" Content="▦  Painéis" Padding="11,7" Click="CapturePanelsNav_Click"
+                                ToolTip="Reabrir painéis ocultos da modalidade atual">
+                            <Button.ContextMenu>
+                                <ContextMenu>
+                                    <MenuItem Header="Fonte do vídeo" Click="CapturePanelMenu_Click" Tag="capture-video-source" />
+                                    <MenuItem Header="Regiões de diálogo · vídeo" Click="CapturePanelMenu_Click" Tag="capture-video-roi" />
+                                    <MenuItem Header="Status da sessão" Click="CapturePanelMenu_Click" Tag="capture-video-session-status" />
+                                    <MenuItem Header="Status dos diálogos" Click="CapturePanelMenu_Click" Tag="capture-video-dialogue-status" />
+                                    <MenuItem Header="Progresso geral do projeto" Click="CapturePanelMenu_Click" Tag="capture-video-progress" />
+                                    <MenuItem Header="Prévia · vídeo" Click="CapturePanelMenu_Click" Tag="capture-video-preview" />
+                                    <MenuItem Header="Segmento e processamento" Click="CapturePanelMenu_Click" Tag="capture-video-processing" />
+                                    <MenuItem Header="Linha do tempo de eventos" Click="CapturePanelMenu_Click" Tag="capture-video-timeline" />
+                                    <MenuItem Header="Lista de eventos" Click="CapturePanelMenu_Click" Tag="capture-video-events" />
+                                    <MenuItem Header="Revisão e edição" Click="CapturePanelMenu_Click" Tag="capture-video-review" />
+                                    <MenuItem Header="Detalhes do evento selecionado" Click="CapturePanelMenu_Click" Tag="capture-video-details" />
+                                    <MenuItem Header="Blocos e sessões · vídeo" Click="CapturePanelMenu_Click" Tag="capture-video-sessions" />
+                                    <Separator />
+                                    <MenuItem Header="Configuração da captura real" Click="CapturePanelMenu_Click" Tag="capture-real-settings" />
+                                    <MenuItem Header="Monitor da captura real" Click="CapturePanelMenu_Click" Tag="capture-real-monitor" />
+                                </ContextMenu>
+                            </Button.ContextMenu>
+                        </Button>
+                    </StackPanel>
+                    <Button x:Name="CollapseHeaderButton" Content="↑" Width="32" Height="32" Padding="0" Margin="10,0,0,0"
+                            FontSize="17" FontWeight="SemiBold" Click="CollapseHeader_Click"
+                            ToolTip="Ocultar cabeçalho e ampliar a área de trabalho"
+                            AutomationProperties.Name="Ocultar cabeçalho" />
                 </StackPanel>
             </DockPanel>
         </Border>
@@ -73,7 +153,7 @@
                             <avalonDock:LayoutAnchorable Title="Navegador de projetos" ContentId="project-explorer" CanClose="True" CanHide="True" CanFloat="True" />
                         </avalonDock:LayoutAnchorablePane>
 
-                        <avalonDock:LayoutDocumentPane>
+                        <avalonDock:LayoutDocumentPane ShowHeader="False">
                             <avalonDock:LayoutDocument Title="Projetos" ContentId="workspace" CanClose="False" IsSelected="True" />
                         </avalonDock:LayoutDocumentPane>
 
@@ -82,11 +162,32 @@
                         </avalonDock:LayoutAnchorablePane>
                     </avalonDock:LayoutPanel>
 
-                    <avalonDock:LayoutAnchorablePane DockHeight="94">
+                    <avalonDock:LayoutAnchorablePane DockHeight="120">
                         <avalonDock:LayoutAnchorable Title="Conexão e atividade" ContentId="diagnostics" CanClose="True" CanHide="True" CanFloat="True" />
+                        <avalonDock:LayoutAnchorable Title="Monitor da Captura" ContentId="capture-monitor" CanClose="True" CanHide="True" CanFloat="True" />
+                        <avalonDock:LayoutAnchorable Title="Eventos da Captura Real" ContentId="capture-events" CanClose="True" CanHide="True" CanFloat="True" />
                     </avalonDock:LayoutAnchorablePane>
                 </avalonDock:LayoutPanel>
             </avalonDock:LayoutRoot>
         </avalonDock:DockingManager>
+
+        <Button x:Name="RestoreHeaderButton" Grid.Row="1" Panel.ZIndex="1000" HorizontalAlignment="Right" VerticalAlignment="Top"
+                Width="34" Height="32" Margin="0,8,16,0" Padding="0" Content="↓" FontSize="17" FontWeight="SemiBold"
+                Visibility="Collapsed" Click="RestoreHeader_Click"
+                ToolTip="Mostrar cabeçalho" AutomationProperties.Name="Mostrar cabeçalho" />
+
+        <Border x:Name="StartupOverlay" Grid.RowSpan="2" Panel.ZIndex="2000" Background="#F7080F1B">
+            <Border Width="440" MaxWidth="440" Padding="30" HorizontalAlignment="Center" VerticalAlignment="Center"
+                    CornerRadius="12" Background="{StaticResource SurfaceBrush}" BorderBrush="{StaticResource BorderBrushSoft}" BorderThickness="1">
+                <StackPanel>
+                    <TextBlock Text="DubSync" FontSize="24" FontWeight="Bold" Foreground="{StaticResource TextBrush}" />
+                    <TextBlock Text="Abrindo o programa" Margin="0,6,0,0" FontSize="15" FontWeight="SemiBold"
+                               Foreground="{StaticResource TextBrush}" />
+                    <TextBlock x:Name="StartupDetail" Text="Preparando a área de trabalho…" Margin="0,8,0,0"
+                               FontSize="12" Foreground="{StaticResource MutedBrush}" TextWrapping="Wrap" />
+                    <ProgressBar IsIndeterminate="True" Height="4" Margin="0,20,0,0" />
+                </StackPanel>
+            </Border>
+        </Border>
     </Grid>
 </Window>

@@ -1,25 +1,121 @@
 <UserControl x:Class="DubSync.Desktop.Views.ProjectPropertiesView"
              xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
              xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
-    <ScrollViewer VerticalScrollBarVisibility="Auto">
-        <StackPanel Margin="17,13">
-            <TextBlock Text="PROJETO ATIVO" FontSize="10" FontWeight="Bold" Foreground="{StaticResource MutedBrush}" />
-            <TextBlock Text="{Binding SelectedProject.Name, TargetNullValue='Nenhum projeto selecionado'}" FontSize="18" FontWeight="SemiBold" TextWrapping="Wrap" Margin="0,10,0,2" />
-            <TextBlock Text="{Binding SelectedProject.GameTitle}" Foreground="{StaticResource MutedBrush}" FontSize="12" />
-            <Separator Margin="0,17,0,13" />
-            <TextBlock Text="ETAPA ATUAL" FontSize="10" FontWeight="Bold" Foreground="{StaticResource MutedBrush}" />
-            <TextBlock Text="{Binding SelectedProject.StageLabel, TargetNullValue='—'}" FontSize="15" FontWeight="SemiBold" Margin="0,5,0,13" />
-            <TextBlock Text="PROGRESSO GERAL" FontSize="10" FontWeight="Bold" Foreground="{StaticResource MutedBrush}" />
-            <ProgressBar Value="{Binding SelectedProject.Summary.ProgressPercent}" Maximum="100" Height="7" Margin="0,8,0,4" Background="#263A52" Foreground="{StaticResource TealBrush}" BorderThickness="0" />
-            <TextBlock Text="{Binding SelectedProject.Summary.ProgressPercent, StringFormat={}{0:0}% concluído}" FontSize="12" Foreground="{StaticResource MutedBrush}" />
-            <UniformGrid Columns="2" Margin="0,18,0,0">
-                <StackPanel Margin="0,0,8,12"><TextBlock Text="{Binding SelectedProject.Summary.Dialogues, TargetNullValue=0}" FontSize="21" FontWeight="SemiBold"/><TextBlock Text="FALAS" FontSize="9" Foreground="{StaticResource MutedBrush}"/></StackPanel>
-                <StackPanel Margin="0,0,0,12"><TextBlock Text="{Binding SelectedProject.Summary.Characters, TargetNullValue=0}" FontSize="21" FontWeight="SemiBold"/><TextBlock Text="PERSONAGENS" FontSize="9" Foreground="{StaticResource MutedBrush}"/></StackPanel>
-                <StackPanel><TextBlock Text="{Binding SelectedProject.Summary.Sessions, TargetNullValue=0}" FontSize="21" FontWeight="SemiBold"/><TextBlock Text="SESSÕES" FontSize="9" Foreground="{StaticResource MutedBrush}"/></StackPanel>
-                <StackPanel><TextBlock Text="{Binding SelectedProject.Summary.ApprovedTakes, TargetNullValue=0}" FontSize="21" FontWeight="SemiBold"/><TextBlock Text="TAKES APROVADOS" FontSize="9" Foreground="{StaticResource MutedBrush}"/></StackPanel>
+    <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
+        <StackPanel Margin="14,15,14,18">
+            <TextBlock Text="PROJETO ATIVO" FontSize="10" FontWeight="Bold" Foreground="{StaticResource TealBrush}" />
+            <TextBlock Text="{Binding SelectedProject.Name, TargetNullValue='Nenhum projeto selecionado'}"
+                       FontSize="17" FontWeight="SemiBold" TextWrapping="Wrap" Margin="0,7,0,3" />
+            <TextBlock Text="{Binding SelectedProject.GameTitle}" Foreground="{StaticResource MutedBrush}" FontSize="12" TextWrapping="Wrap" />
+
+            <Border Background="#122235" BorderBrush="{StaticResource BorderBrushSoft}" BorderThickness="1" CornerRadius="10" Padding="12" Margin="0,17,0,0">
+                <StackPanel>
+                    <Grid>
+                        <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+                        <TextBlock Text="ETAPA ATUAL" FontSize="10" FontWeight="Bold" Foreground="{StaticResource MutedBrush}" VerticalAlignment="Center" />
+                        <TextBlock Grid.Column="1" Text="{Binding SelectedProject.StageLabel, TargetNullValue='—'}" FontSize="12" FontWeight="SemiBold" Foreground="{StaticResource TealBrush}" />
+                    </Grid>
+                    <Border Height="1" Background="#263A52" Margin="0,11,0,10" />
+                    <Grid>
+                        <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+                        <TextBlock Text="Progresso geral" FontSize="12" FontWeight="SemiBold" />
+                        <TextBlock Grid.Column="1" Text="{Binding SelectedProjectVideoProgress.Summary.ProgressPercent, StringFormat={}{0:0}%}" FontSize="12" FontWeight="Bold" Foreground="{StaticResource TealBrush}" />
+                    </Grid>
+                    <ProgressBar Value="{Binding SelectedProjectVideoProgress.Summary.ProgressPercent}" Maximum="100" Height="7" Margin="0,8,0,0" Background="#263A52" Foreground="{StaticResource TealBrush}" BorderThickness="0" />
+                    <TextBlock Text="{Binding SelectedProjectVideoProgress.Summary.VideoSummaryLabel}" FontSize="10" Foreground="{StaticResource MutedBrush}" Margin="0,8,0,0" />
+                    <TextBlock Text="{Binding SelectedProjectVideoProgress.Summary.BlockSummaryLabel}" FontSize="10" Foreground="{StaticResource MutedBrush}" Margin="0,3,0,0" />
+                    <TextBlock Text="{Binding SelectedProjectVideoProgress.Summary.ConfirmationSummaryLabel}" FontSize="10" Foreground="{StaticResource MutedBrush}" Margin="0,3,0,0" />
+                    <TextBlock Text="{Binding SelectedProjectVideoProgress.Summary.DubbingSummaryLabel}" FontSize="10" Foreground="{StaticResource MutedBrush}" Margin="0,3,0,0" />
+                    <TextBlock Text="{Binding SelectedProjectVideoProgress.Summary.CharacterSummaryLabel}" FontSize="10" Foreground="{StaticResource MutedBrush}" Margin="0,3,0,0" />
+                </StackPanel>
+            </Border>
+
+            <TextBlock Text="RESUMO" FontSize="10" FontWeight="Bold" Foreground="{StaticResource MutedBrush}" Margin="1,18,0,8" />
+            <UniformGrid Columns="2">
+                <Border Background="{StaticResource SurfaceBrush}" BorderBrush="{StaticResource BorderBrushSoft}" BorderThickness="1" CornerRadius="9" Padding="10" Margin="0,0,6,6">
+                    <StackPanel><TextBlock Text="{Binding SelectedProject.Summary.Dialogues, TargetNullValue=0}" FontSize="20" FontWeight="SemiBold"/><TextBlock Text="FALAS" FontSize="9" FontWeight="SemiBold" Foreground="{StaticResource MutedBrush}" Margin="0,3,0,0"/></StackPanel>
+                </Border>
+                <Border Background="{StaticResource SurfaceBrush}" BorderBrush="{StaticResource BorderBrushSoft}" BorderThickness="1" CornerRadius="9" Padding="10" Margin="0,0,0,6">
+                    <StackPanel><TextBlock Text="{Binding SelectedProject.Summary.Characters, TargetNullValue=0}" FontSize="20" FontWeight="SemiBold"/><TextBlock Text="PERSONAGENS" FontSize="9" FontWeight="SemiBold" Foreground="{StaticResource MutedBrush}" Margin="0,3,0,0"/></StackPanel>
+                </Border>
+                <Border Background="{StaticResource SurfaceBrush}" BorderBrush="{StaticResource BorderBrushSoft}" BorderThickness="1" CornerRadius="9" Padding="10" Margin="0,0,6,0">
+                    <StackPanel><TextBlock Text="{Binding SelectedProject.Summary.Sessions, TargetNullValue=0}" FontSize="20" FontWeight="SemiBold"/><TextBlock Text="SESSÕES" FontSize="9" FontWeight="SemiBold" Foreground="{StaticResource MutedBrush}" Margin="0,3,0,0"/></StackPanel>
+                </Border>
+                <Border Background="{StaticResource SurfaceBrush}" BorderBrush="{StaticResource BorderBrushSoft}" BorderThickness="1" CornerRadius="9" Padding="10" Margin="0">
+                    <StackPanel><TextBlock Text="{Binding SelectedProject.Summary.ApprovedTakes, TargetNullValue=0}" FontSize="20" FontWeight="SemiBold"/><TextBlock Text="TAKES APROVADOS" FontSize="9" FontWeight="SemiBold" Foreground="{StaticResource MutedBrush}" Margin="0,3,0,0" TextTrimming="CharacterEllipsis"/></StackPanel>
+                </Border>
             </UniformGrid>
-            <Border Background="#122235" BorderBrush="{StaticResource BorderBrushSoft}" BorderThickness="1" CornerRadius="9" Padding="11" Margin="0,20,0,0">
-                <TextBlock Text="Os dados continuam no banco DubSync existente. Este painel apenas consulta e abre projetos pela API local." FontSize="11" Foreground="{StaticResource MutedBrush}" TextWrapping="Wrap" />
+
+            <TextBlock Text="ARMAZENAMENTO" FontSize="10" FontWeight="Bold" Foreground="{StaticResource MutedBrush}" Margin="1,18,0,8" />
+            <Border Background="{StaticResource SurfaceBrush}" BorderBrush="{StaticResource BorderBrushSoft}" BorderThickness="1" CornerRadius="9" Padding="10">
+                <StackPanel>
+                    <TextBlock Text="{Binding SelectedProjectVideoProgress.Storage.ProjectRoot}" FontSize="9" Foreground="{StaticResource MutedBrush}" TextWrapping="Wrap" />
+                    <TextBlock Text="{Binding SelectedProjectVideoProgress.Storage.DiskSpaceLabel}" FontSize="10" FontWeight="SemiBold" Margin="0,5,0,0" />
+                    <Grid Margin="0,7,0,0">
+                        <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+                        <TextBlock Text="Vídeos no disco" FontSize="10" Foreground="{StaticResource MutedBrush}" />
+                        <TextBlock Grid.Column="1" Text="{Binding SelectedProjectVideoProgress.Storage.VideosSpaceLabel}" FontSize="10" FontWeight="SemiBold" />
+                    </Grid>
+                    <Grid Margin="0,3,0,0">
+                        <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+                        <TextBlock Text="Dublagens geradas" FontSize="10" Foreground="{StaticResource MutedBrush}" />
+                        <TextBlock Grid.Column="1" Text="{Binding SelectedProjectVideoProgress.Storage.DubbingSpaceLabel}" FontSize="10" FontWeight="SemiBold" />
+                    </Grid>
+                </StackPanel>
+            </Border>
+
+            <TextBlock Text="PROGRESSO POR VÍDEO E BLOCO" FontSize="10" FontWeight="Bold" Foreground="{StaticResource MutedBrush}" Margin="1,18,0,8" />
+            <ItemsControl ItemsSource="{Binding SelectedProjectVideoProgress.Videos}">
+                <ItemsControl.ItemTemplate>
+                    <DataTemplate>
+                        <Border Background="#101C2A" BorderBrush="{StaticResource BorderBrushSoft}" BorderThickness="1" CornerRadius="9" Padding="10" Margin="0,0,0,8">
+                            <StackPanel>
+                                <TextBlock Text="{Binding Label}" FontSize="12" FontWeight="Bold" Foreground="{StaticResource TealBrush}" />
+                                <TextBlock Text="{Binding Title}" FontSize="11" FontWeight="SemiBold" TextWrapping="Wrap" Margin="0,3,0,0" />
+                                <TextBlock Text="{Binding StatusLabel}" FontSize="9" Foreground="{StaticResource MutedBrush}" Margin="0,2,0,0" />
+                                <ProgressBar Value="{Binding CapturePercent}" Maximum="100" Height="5" Margin="0,7,0,0" Background="#263A52" Foreground="{StaticResource TealBrush}" BorderThickness="0" />
+                                <TextBlock Text="{Binding BlockSummaryLabel}" FontSize="10" Foreground="{StaticResource MutedBrush}" Margin="0,4,0,0" />
+                                <TextBlock Text="{Binding ConfirmationSummaryLabel}" FontSize="10" Foreground="{StaticResource MutedBrush}" Margin="0,3,0,0" />
+                                <TextBlock Text="{Binding DubbingSummaryLabel}" FontSize="10" Foreground="{StaticResource MutedBrush}" Margin="0,3,0,0" />
+                                <TextBlock Text="{Binding Characters, StringFormat={}{0} personagens envolvidos}" FontSize="10" Foreground="{StaticResource MutedBrush}" Margin="0,3,0,0" />
+                                <ItemsControl ItemsSource="{Binding Blocks}" Margin="0,7,0,0">
+                                    <ItemsControl.ItemTemplate>
+                                        <DataTemplate>
+                                            <Border Background="#0B1421" CornerRadius="5" Padding="7,5" Margin="0,0,0,4">
+                                                <StackPanel>
+                                                    <TextBlock FontSize="10" FontWeight="SemiBold">
+                                                        <Run Text="Bloco " /><Run Text="{Binding Index, Mode=OneWay}" /><Run Text=" · " /><Run Text="{Binding StateLabel, Mode=OneWay}" />
+                                                    </TextBlock>
+                                                    <ProgressBar Value="{Binding CapturePercent}" Maximum="100" Height="4" Margin="0,5,0,0" Background="#263A52" Foreground="{StaticResource TealBrush}" BorderThickness="0" />
+                                                    <TextBlock Text="{Binding CaptureSummaryLabel}" FontSize="9" Foreground="{StaticResource MutedBrush}" Margin="0,2,0,0" />
+                                                    <TextBlock Text="{Binding ConfirmationSummaryLabel}" FontSize="9" Foreground="{StaticResource MutedBrush}" Margin="0,2,0,0" />
+                                                    <TextBlock Text="{Binding DubbingSummaryLabel}" FontSize="9" Foreground="{StaticResource MutedBrush}" Margin="0,2,0,0" />
+                                                    <TextBlock Text="{Binding Characters, StringFormat={}{0} personagens}" FontSize="9" Foreground="{StaticResource MutedBrush}" Margin="0,2,0,0" />
+                                                    <TextBlock Text="{Binding FailureSummaryLabel}" FontSize="9" Foreground="#FFB86B" TextWrapping="Wrap" Margin="0,5,0,0">
+                                                        <TextBlock.Style>
+                                                            <Style TargetType="TextBlock">
+                                                                <Setter Property="Visibility" Value="Collapsed" />
+                                                                <Style.Triggers>
+                                                                    <DataTrigger Binding="{Binding HasFailure}" Value="True">
+                                                                        <Setter Property="Visibility" Value="Visible" />
+                                                                    </DataTrigger>
+                                                                </Style.Triggers>
+                                                            </Style>
+                                                        </TextBlock.Style>
+                                                    </TextBlock>
+                                                </StackPanel>
+                                            </Border>
+                                        </DataTemplate>
+                                    </ItemsControl.ItemTemplate>
+                                </ItemsControl>
+                            </StackPanel>
+                        </Border>
+                    </DataTemplate>
+                </ItemsControl.ItemTemplate>
+            </ItemsControl>
+
+            <Border Background="#101C2A" BorderBrush="{StaticResource BorderBrushSoft}" BorderThickness="1" CornerRadius="9" Padding="10" Margin="0,16,0,0">
+                <TextBlock Text="Os dados permanecem no banco DubSync. Este painel consulta o projeto pelo serviço local." FontSize="11" Foreground="{StaticResource MutedBrush}" TextWrapping="Wrap" />
             </Border>
         </StackPanel>
     </ScrollViewer>
